@@ -593,6 +593,7 @@ class TunPacketEngine(
 
             val initialHost = fakeIpPool.lookupDomain(key.dstIp)
             val fallbackIp = DnsPacketCodec.ipIntToString(key.dstIp)
+            fakeIpPool.acquire(key.dstIp)
 
             relayJob = scope.launch {
                 var ok = false
@@ -615,6 +616,7 @@ class TunPacketEngine(
                     closed = true
                     clientQueue.offer(EOF_SENTINEL)
                     tcpSessions.remove(key, this@TunTcpSession)
+                    fakeIpPool.release(key.dstIp)
                 }
             }
         }

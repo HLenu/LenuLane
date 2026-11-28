@@ -1,8 +1,12 @@
 package net.steampp.wattkit.vpn
 
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
 import net.steampp.wattkit.authenticator.SteamTotp
 import net.steampp.wattkit.proxy.DoHResolver
+import net.steampp.wattkit.proxy.ProxyConnectionDispatcher
 import org.junit.Test
+import java.io.IOException
 
 class DnsAndFakeIpTest {
     @Test fun fakeIpPoolAllocatesInRfc2544SubnetAndLooksUpDomain() {
@@ -17,6 +21,67 @@ class DnsAndFakeIpTest {
         check(DnsPacketCodec.ipIntToString(ip1).startsWith("198.18."))
         check(pool.lookupDomain(ip1) == "steamcommunity.com")
         check(pool.lookupDomain(ip3) == "store.steampowered.com")
+    }
+
+    @Test fun fakeIpPoolLruEvictsInactiveAndProtectsActiveSessions() {
+        val pool = FakeIpPool(maxEntries = 3)
+        val ipA = pool.allocate("a.example.com")
+        val ipB = pool.allocate("b.example.com")
+        val ipC = pool.allocate("c.example.com")
+
+        // Pin oldest entry A as active; B is the oldest inactive entry so B should be evicted first.
+        pool.acquire(ipA)
+        val ipD = pool.allocate("d.example.com")
+
+        check(ipD == ipB) { "Expected LRU inactive IP B to be recycled, got $ipD vs $ipB" }
+        check(pool.lookupDomain(ipA) == "a.example.com") { "Active Fake-IP A must not be evicted" }
+        check(pool.lookupDomain(ipD) == "d.example.com")
+        check(pool.size() == 3)
+
+        // Because lookupDomain(ipA) and lookupDomain(ipD) refreshed A and D, C is now the oldest inactive entry.
+        pool.release(ipA)
+        val ipE = pool.allocate("e.example.com")
+        check(ipE == ipC) { "Expected oldest untouched entry C to be evicted first, got $ipE vs $ipC" }
+        check(pool.lookupDomain(ipE) == "e.example.com")
+
+        // Next eviction should recycle A (now oldest inactive after release).
+        val ipF = pool.allocate("f.example.com")
+        check(ipF == ipA) { "After release, oldest inactive IP A should be eligible for eviction" }
+        check(pool.lookupDomain(ipF) == "f.example.com")
+    }
+
+    @Test fun happyEyeballsStaggeredPairPrefersFastSecondaryWhenPrimaryStalls() = runBlocking {
+        val t0 = System.currentTimeMillis()
+        val res = ProxyConnectionDispatcher.raceStaggeredPair(
+            staggerMs = 40L,
+            primary = {
+                delay(1500L)
+                "primary"
+            },
+            secondary = {
+                delay(15L)
+                "secondary"
+            }
+        )
+        val elapsed = System.currentTimeMillis() - t0
+        check(res.getOrNull() == "secondary") { "Expected secondary to win when primary stalls, got $res" }
+        check(elapsed < 500L) { "Expected fast failover, elapsed=${elapsed}ms" }
+    }
+
+    @Test fun happyEyeballsStartsSecondaryImmediatelyWhenPrimaryFailsFast() = runBlocking {
+        val t0 = System.currentTimeMillis()
+        val res = ProxyConnectionDispatcher.raceStaggeredPair(
+            staggerMs = 1000L,
+            primary = {
+                throw IOException("ECONNREFUSED")
+            },
+            secondary = {
+                "secondary-ok"
+            }
+        )
+        val elapsed = System.currentTimeMillis() - t0
+        check(res.getOrNull() == "secondary-ok") { "Expected secondary-ok, got $res" }
+        check(elapsed < 400L) { "Expected secondary to start without waiting full stagger, elapsed=${elapsed}ms" }
     }
 
     @Test fun dnsPacketCodecRoundtripsQueryAndAResponse() {

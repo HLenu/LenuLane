@@ -20,6 +20,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -47,7 +48,7 @@ fun SettingsScreen() {
     var generatedHostsText by remember { mutableStateOf<String?>(null) }
     var results by remember { mutableStateOf<List<DiagnosticResult>>(emptyList()) }
     var hostsResult by remember { mutableStateOf<HostsInspectionResult?>(null) }
-    val recentConnections by TrafficTelemetry.recentConnections.collectAsState()
+    val recentConnections by TrafficTelemetry.recentConnections.collectAsStateWithLifecycle()
     val targets = remember { NetworkDiagnostics.defaultTargets }
     val timeFormatter = remember { SimpleDateFormat("HH:mm:ss", Locale.US) }
 

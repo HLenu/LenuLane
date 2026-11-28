@@ -18,6 +18,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -46,25 +47,27 @@ fun HomeScreen(
     onToggleVpn: () -> Unit,
     onNavigateToTab: (Int) -> Unit
 ) {
-    val liveDownloadSpeed by WattVpnService.rxSpeed.collectAsState()
-    val liveUploadSpeed by WattVpnService.txSpeed.collectAsState()
-    val vpnStartTime by WattVpnService.startTime.collectAsState()
-    val networkStatus by WattVpnService.networkStatus.collectAsState()
-    val dnsCacheHits by WattVpnService.dnsCacheHits.collectAsState()
+    val liveDownloadSpeed by WattVpnService.rxSpeed.collectAsStateWithLifecycle()
+    val liveUploadSpeed by WattVpnService.txSpeed.collectAsStateWithLifecycle()
+    val vpnStartTime by WattVpnService.startTime.collectAsStateWithLifecycle()
+    val networkStatus by WattVpnService.networkStatus.collectAsStateWithLifecycle()
+    val dnsCacheHits by WattVpnService.dnsCacheHits.collectAsStateWithLifecycle()
 
-    val routingMode by RuleManager.routingMode.collectAsState()
-    val dohProvider by RuleManager.dohProvider.collectAsState()
-    val appSplitMode by RuleManager.appSplitMode.collectAsState()
-    val selectedAppPackages by RuleManager.selectedAppPackages.collectAsState()
-    val totalHits by TrafficTelemetry.totalHits.collectAsState()
-    val activeConns by TrafficTelemetry.activeConnectionCount.collectAsState()
-    val recentConnections by TrafficTelemetry.recentConnections.collectAsState()
-    val enabledRuleCount = RuleManager.getEnabledCount()
-    val totalRuleCount = RuleManager.allRules.size
-    val appScopeLabel = when (appSplitMode) {
-        AppSplitMode.ALL_APPS -> "全部应用"
-        AppSplitMode.ONLY_SELECTED -> "白名单 ${selectedAppPackages.size} 应用"
-        AppSplitMode.BYPASS_SELECTED -> "绕过 ${selectedAppPackages.size} 应用"
+    val routingMode by RuleManager.routingMode.collectAsStateWithLifecycle()
+    val dohProvider by RuleManager.dohProvider.collectAsStateWithLifecycle()
+    val appSplitMode by RuleManager.appSplitMode.collectAsStateWithLifecycle()
+    val selectedAppPackages by RuleManager.selectedAppPackages.collectAsStateWithLifecycle()
+    val totalHits by TrafficTelemetry.totalHits.collectAsStateWithLifecycle()
+    val activeConns by TrafficTelemetry.activeConnectionCount.collectAsStateWithLifecycle()
+    val recentConnections by TrafficTelemetry.recentConnections.collectAsStateWithLifecycle()
+    val enabledRuleCount by remember { derivedStateOf { RuleManager.getEnabledCount() } }
+    val totalRuleCount by remember { derivedStateOf { RuleManager.allRules.size } }
+    val appScopeLabel = remember(appSplitMode, selectedAppPackages.size) {
+        when (appSplitMode) {
+            AppSplitMode.ALL_APPS -> "全部应用"
+            AppSplitMode.ONLY_SELECTED -> "白名单 ${selectedAppPackages.size} 应用"
+            AppSplitMode.BYPASS_SELECTED -> "绕过 ${selectedAppPackages.size} 应用"
+        }
     }
 
     var elapsedSeconds by remember { mutableLongStateOf(0L) }

@@ -1,8 +1,16 @@
 import java.io.File
+import java.util.Properties
 
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
+}
+
+val localProps = Properties().apply {
+    val localFile = rootProject.file("local.properties")
+    if (localFile.exists()) {
+        localFile.inputStream().use { load(it) }
+    }
 }
 
 android {
@@ -23,26 +31,25 @@ android {
     }
 
     signingConfigs {
-        // Release signing checks WATTKIT_* env vars first, then the local official
-        // keystore so locally built APKs remain upgrade-compatible with v1.0.0.
+        // Release signing checks WATTKIT_* env vars first, then optional local.properties
+        // entries (wattkit.storeFile / wattkit.storePassword / wattkit.keyAlias / wattkit.keyPassword).
         // In CI or external environments without either, release falls back to debug.
-        val envStore = System.getenv("WATTKIT_STORE_FILE")?.let { File(it) }
-        val localOfficialStore = File("C:/Users/Administrator/Documents/Watt-Toolkit-Keystore/repair-test.keystore")
-        if (envStore != null && envStore.exists()) {
+        val storePath = System.getenv("WATTKIT_STORE_FILE")
+            ?.takeIf { it.isNotBlank() }
+            ?: localProps.getProperty("wattkit.storeFile")?.takeIf { it.isNotBlank() }
+        val resolvedStore = storePath?.let { File(it) }
+        if (resolvedStore != null && resolvedStore.exists()) {
             create("release") {
-                storeFile = envStore
-                storePassword = System.getenv("WATTKIT_STORE_PASSWORD") ?: ""
-                keyAlias = System.getenv("WATTKIT_KEY_ALIAS") ?: ""
-                keyPassword = System.getenv("WATTKIT_KEY_PASSWORD") ?: ""
-                enableV1Signing = true
-                enableV2Signing = true
-            }
-        } else if (localOfficialStore.exists()) {
-            create("release") {
-                storeFile = localOfficialStore
-                storePassword = "android"
-                keyAlias = "androidrepair"
-                keyPassword = "android"
+                storeFile = resolvedStore
+                storePassword = System.getenv("WATTKIT_STORE_PASSWORD")
+                    ?: localProps.getProperty("wattkit.storePassword")
+                    ?: ""
+                keyAlias = System.getenv("WATTKIT_KEY_ALIAS")
+                    ?: localProps.getProperty("wattkit.keyAlias")
+                    ?: ""
+                keyPassword = System.getenv("WATTKIT_KEY_PASSWORD")
+                    ?: localProps.getProperty("wattkit.keyPassword")
+                    ?: ""
                 enableV1Signing = true
                 enableV2Signing = true
             }
@@ -51,9 +58,8 @@ android {
 
     buildTypes {
         release {
-            // R8 is intentionally left off for now; enable together with
-            // proguard-rules.pro once rules are verified on a real build.
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
@@ -95,6 +101,7 @@ android {
 dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.4")
+    implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.4")
     implementation("androidx.activity:activity-compose:1.9.1")
 
     val composeBom = platform("androidx.compose:compose-bom:2024.06.00")

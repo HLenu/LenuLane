@@ -20,6 +20,7 @@ import androidx.compose.material.icons.automirrored.filled.CallSplit
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -52,14 +53,14 @@ fun AccelerationScreen(
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
     val rules = RuleManager.allRules
-    val routingMode by RuleManager.routingMode.collectAsState()
-    val dohProvider by RuleManager.dohProvider.collectAsState()
-    val tlsFragmentEnabled by RuleManager.tlsFragmentEnabled.collectAsState()
-    val tlsDesyncMode by RuleManager.tlsDesyncMode.collectAsState()
-    val appSplitMode by RuleManager.appSplitMode.collectAsState()
-    val selectedAppPackages by RuleManager.selectedAppPackages.collectAsState()
-    val upstreamProxy by RuleManager.upstreamProxy.collectAsState()
-    val ruleStats by TrafficTelemetry.ruleStats.collectAsState()
+    val routingMode by RuleManager.routingMode.collectAsStateWithLifecycle()
+    val dohProvider by RuleManager.dohProvider.collectAsStateWithLifecycle()
+    val tlsFragmentEnabled by RuleManager.tlsFragmentEnabled.collectAsStateWithLifecycle()
+    val tlsDesyncMode by RuleManager.tlsDesyncMode.collectAsStateWithLifecycle()
+    val appSplitMode by RuleManager.appSplitMode.collectAsStateWithLifecycle()
+    val selectedAppPackages by RuleManager.selectedAppPackages.collectAsStateWithLifecycle()
+    val upstreamProxy by RuleManager.upstreamProxy.collectAsStateWithLifecycle()
+    val ruleStats by TrafficTelemetry.ruleStats.collectAsStateWithLifecycle()
 
     var selectedCategory by remember { mutableStateOf(RuleCategory.ALL) }
     var searchQuery by remember { mutableStateOf("") }

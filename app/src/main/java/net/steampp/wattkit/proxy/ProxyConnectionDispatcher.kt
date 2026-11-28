@@ -2,8 +2,10 @@ package net.steampp.wattkit.proxy
 
 import android.util.Log
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -26,6 +28,83 @@ import java.net.Socket
  */
 object ProxyConnectionDispatcher {
     private const val TAG = "ProxyDispatcher"
+    internal const val HAPPY_EYEBALLS_STAGGER_MS = 200L
+
+    private data class CandidateAttemptResult(
+        val socket: Socket,
+        val ip: String,
+        val preReadDownBuf: ByteArray?,
+        val preReadDownLen: Int,
+        val initialWrittenUpstream: Boolean
+    )
+
+    /**
+     * Lightweight Happy Eyeballs race: starts [primary] immediately and launches [secondary]
+     * after [staggerMs] (or immediately if [primary] fails early). Returns the first successful
+     * result, cancels the slower branch, and invokes [onDiscard] on any extra winning result.
+     */
+    internal suspend fun <T> raceStaggeredPair(
+        staggerMs: Long = HAPPY_EYEBALLS_STAGGER_MS,
+        primary: suspend () -> T,
+        secondary: suspend () -> T,
+        onDiscard: (T) -> Unit = {}
+    ): Result<T> = coroutineScope {
+        val resultChannel = Channel<Result<T>>(capacity = 2)
+        val primaryFailed = CompletableDeferred<Unit>()
+
+        val firstJob = launch(Dispatchers.IO) {
+            val res = try {
+                Result.success(primary())
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                primaryFailed.complete(Unit)
+                Result.failure(e)
+            }
+            if (!resultChannel.trySend(res).isSuccess) {
+                res.getOrNull()?.let(onDiscard)
+            }
+        }
+
+        val secondJob = launch(Dispatchers.IO) {
+            withTimeoutOrNull(staggerMs) {
+                primaryFailed.await()
+            }
+            val res = try {
+                Result.success(secondary())
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+            if (!resultChannel.trySend(res).isSuccess) {
+                res.getOrNull()?.let(onDiscard)
+            }
+        }
+
+        var firstFailure: Throwable? = null
+        try {
+            repeat(2) {
+                val res = resultChannel.receive()
+                if (res.isSuccess) {
+                    firstJob.cancel()
+                    secondJob.cancel()
+                    while (true) {
+                        val extra = resultChannel.tryReceive().getOrNull() ?: break
+                        extra.getOrNull()?.let(onDiscard)
+                    }
+                    return@coroutineScope res
+                } else if (firstFailure == null) {
+                    firstFailure = res.exceptionOrNull()
+                }
+            }
+            Result.failure(firstFailure ?: IOException("Both Happy Eyeballs attempts failed"))
+        } finally {
+            firstJob.cancel()
+            secondJob.cancel()
+            resultChannel.close()
+        }
+    }
 
     suspend fun relayConnection(
         clientIn: InputStream,
@@ -74,12 +153,14 @@ object ProxyConnectionDispatcher {
         val rxCounter = AtomicLong(0L)
         val startMs = System.currentTimeMillis()
 
-        fun newProtectedSocket(): Socket = Socket().also { s ->
+        fun newProtectedSocket(trackAsActive: Boolean = true): Socket = Socket().also { s ->
             try { s.bind(null) } catch (_: Exception) {}
             vpnProtect?.invoke(s)
             s.tcpNoDelay = true
             s.soTimeout = 30000
-            activeSocketRef.set(s)
+            if (trackAsActive) {
+                activeSocketRef.set(s)
+            }
         }
 
         try {
@@ -107,17 +188,22 @@ object ProxyConnectionDispatcher {
                         useTlsFragment = isTlsClientHello && RuleManager.tlsFragmentEnabled.value
                         val configuredDesyncMode = RuleManager.tlsDesyncMode.value
                         val attempts = candidates.take(3)
-                        var connectedSock: Socket? = null
-                        var lastErr: Exception? = null
 
-                        for (idx in attempts.indices) {
-                            val candIp = attempts[idx]
-                            val attemptSock = newProtectedSocket()
+                        suspend fun attemptCandidate(idx: Int, candIp: String): CandidateAttemptResult {
+                            val attemptSock = newProtectedSocket(trackAsActive = false)
+                            val attemptCancel = coroutineContext[Job]?.invokeOnCompletion { cause ->
+                                if (cause != null) {
+                                    try { attemptSock.close() } catch (_: Exception) {}
+                                }
+                            }
                             val desyncModeForAttempt = when (configuredDesyncMode) {
                                 TlsDesyncMode.ADAPTIVE ->
                                     if (idx == 0) TlsDesyncMode.TLS_RECORD_SPLIT else TlsDesyncMode.TCP_SEGMENT_SPLIT
                                 else -> configuredDesyncMode
                             }
+                            var written = false
+                            var probeDownBuf: ByteArray? = null
+                            var probeDownLen = 0
                             try {
                                 val t0 = System.currentTimeMillis()
                                 attemptSock.connect(InetSocketAddress(candIp, targetPort), 2500)
@@ -130,33 +216,80 @@ object ProxyConnectionDispatcher {
                                         enableFragment = useTlsFragment,
                                         mode = desyncModeForAttempt
                                     )
-                                    initialWrittenUpstream = true
+                                    written = true
                                 }
-                                if (useTlsFragment && initialWrittenUpstream) {
+                                if (useTlsFragment && written) {
                                     // Verify ServerHello arrives cleanly; if DPI resets/closes candidate #1, fail over & adapt mode.
                                     val probeBuf = ByteArray(16384)
                                     val n = attemptSock.getInputStream().read(probeBuf)
                                     if (n <= 0) {
                                         throw IOException("Immediate TLS handshake EOF from $candIp")
                                     }
-                                    preReadDownBuf = probeBuf
-                                    preReadDownLen = n
+                                    probeDownBuf = probeBuf
+                                    probeDownLen = n
                                 }
                                 val rttMs = System.currentTimeMillis() - t0
                                 DoHResolver.recordIpSuccess(hostDomain, candIp, rttMs)
-                                connectedSock = attemptSock
-                                resolvedIp = candIp
-                                break
+                                attemptCancel?.dispose()
+                                return CandidateAttemptResult(
+                                    socket = attemptSock,
+                                    ip = candIp,
+                                    preReadDownBuf = probeDownBuf,
+                                    preReadDownLen = probeDownLen,
+                                    initialWrittenUpstream = written
+                                )
+                            } catch (e: CancellationException) {
+                                attemptCancel?.dispose()
+                                try { attemptSock.close() } catch (_: Exception) {}
+                                throw e
                             } catch (e: Exception) {
-                                lastErr = e
-                                initialWrittenUpstream = false
+                                attemptCancel?.dispose()
                                 try { attemptSock.close() } catch (_: Exception) {}
                                 if (attempts.size > 1) {
                                     DoHResolver.markIpFailed(hostDomain, candIp)
                                 }
+                                throw e
                             }
                         }
-                        targetSocket = connectedSock ?: throw (lastErr ?: IOException("All candidates failed for $hostDomain"))
+
+                        var winner: CandidateAttemptResult? = null
+                        var lastErr: Throwable? = null
+
+                        if (attempts.size >= 2) {
+                            val raced = raceStaggeredPair(
+                                staggerMs = HAPPY_EYEBALLS_STAGGER_MS,
+                                primary = { attemptCandidate(0, attempts[0]) },
+                                secondary = { attemptCandidate(1, attempts[1]) },
+                                onDiscard = { discarded ->
+                                    try { discarded.socket.close() } catch (_: Exception) {}
+                                }
+                            )
+                            winner = raced.getOrNull()
+                            lastErr = raced.exceptionOrNull()
+
+                            if (winner == null && attempts.size >= 3) {
+                                try {
+                                    winner = attemptCandidate(2, attempts[2])
+                                } catch (e: Exception) {
+                                    lastErr = e
+                                }
+                            }
+                        } else {
+                            try {
+                                winner = attemptCandidate(0, attempts[0])
+                            } catch (e: Exception) {
+                                lastErr = e
+                            }
+                        }
+
+                        val connected = winner
+                            ?: throw (lastErr as? Exception ?: IOException("All candidates failed for $hostDomain", lastErr))
+                        activeSocketRef.set(connected.socket)
+                        targetSocket = connected.socket
+                        resolvedIp = connected.ip
+                        preReadDownBuf = connected.preReadDownBuf
+                        preReadDownLen = connected.preReadDownLen
+                        initialWrittenUpstream = connected.initialWrittenUpstream
                     }
 
                     AccelerationStrategy.CLEAN_DNS_DIRECT -> {
