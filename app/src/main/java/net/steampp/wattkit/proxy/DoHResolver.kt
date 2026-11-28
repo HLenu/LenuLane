@@ -201,7 +201,15 @@ object DoHResolver {
     fun clearCache() {
         cache.clear()
         ipScores.clear()
+        inFlightLocks.clear()
         cloudflareFallbackCooldownUntilMs = 0L
+    }
+
+    private fun lockForDomain(clean: String): Any {
+        if (inFlightLocks.size > 512) {
+            inFlightLocks.keys.removeIf { !cache.containsKey(it) }
+        }
+        return inFlightLocks.computeIfAbsent(clean) { Any() }
     }
 
     /**
@@ -259,7 +267,7 @@ object DoHResolver {
         }
 
         // In-flight deduplication per domain: burst connections share a single DoH lookup
-        val domainLock = inFlightLocks.computeIfAbsent(clean) { Any() }
+        val domainLock = lockForDomain(clean)
         synchronized(domainLock) {
             val freshNow = System.currentTimeMillis()
             cache[clean]?.takeIf { freshNow < it.expiresAtMs && it.ips.isNotEmpty() }?.let { cached ->
@@ -356,7 +364,7 @@ object DoHResolver {
             ((prev * 7L) + (clamped * 3L)) / 10L
         }
         ipScores[k] = updated
-        val domainLock = inFlightLocks.computeIfAbsent(clean) { Any() }
+        val domainLock = lockForDomain(clean)
         synchronized(domainLock) {
             val cached = cache[clean] ?: return
             if (cached.ips.size <= 1) return
@@ -372,7 +380,7 @@ object DoHResolver {
         val clean = hostname.lowercase().trim().trimEnd('.')
         if (clean.isEmpty() || failedIp.isBlank()) return
         ipScores[scoreKey(clean, failedIp)] = 60_000L
-        val domainLock = inFlightLocks.computeIfAbsent(clean) { Any() }
+        val domainLock = lockForDomain(clean)
         synchronized(domainLock) {
             val cached = cache[clean] ?: return
             if (cached.ips.size <= 1) return
@@ -472,13 +480,25 @@ object DoHResolver {
             socket = DatagramSocket()
             udpProtectCallback?.invoke(socket)
             socket.soTimeout = 1000
-            val wireQuery = DnsPacketCodec.buildQuery(domain, DnsPacketCodec.TYPE_A, (System.nanoTime() and 0xFFFF).toInt())
+            val txId = (System.nanoTime() and 0xFFFF).toInt()
+            val wireQuery = DnsPacketCodec.buildQuery(domain, DnsPacketCodec.TYPE_A, txId)
             val serverAddr = InetAddress.getByName(dnsServerIp)
             socket.send(DatagramPacket(wireQuery, wireQuery.size, serverAddr, 53))
             val buf = ByteArray(1024)
-            val respPkt = DatagramPacket(buf, buf.size)
-            socket.receive(respPkt)
-            val records = DnsPacketCodec.extractARecords(buf, respPkt.length)
+            var respLen = -1
+            for (attempt in 0 until 3) {
+                val respPkt = DatagramPacket(buf, buf.size)
+                socket.receive(respPkt)
+                if (respPkt.length >= 12) {
+                    val respTxId = ((buf[0].toInt() and 0xFF) shl 8) or (buf[1].toInt() and 0xFF)
+                    if (respTxId == txId) {
+                        respLen = respPkt.length
+                        break
+                    }
+                }
+            }
+            if (respLen < 12) return null
+            val records = DnsPacketCodec.extractARecords(buf, respLen)
             val validIps = mutableListOf<String>()
             var bestTtl = 60
             for ((ipInt, ttl) in records) {

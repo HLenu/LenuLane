@@ -11,6 +11,7 @@ import java.io.ByteArrayOutputStream
 import java.net.URI
 import java.net.URLDecoder
 import java.nio.ByteBuffer
+import java.util.UUID
 import java.util.regex.Pattern
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
@@ -99,7 +100,7 @@ object SteamTotp {
                 .ifEmpty { params["issuer"]?.trim() ?: "Steam Guard" }
 
             SteamAccount(
-                id = "otp_${System.currentTimeMillis()}",
+                id = "otp_${UUID.randomUUID()}",
                 accountName = labelAccount,
                 sharedSecret = encodedBase64
             )

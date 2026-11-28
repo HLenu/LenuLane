@@ -202,5 +202,9 @@ class DnsAndFakeIpTest {
 
         val confHash = SteamTotp.generateConfirmationHash(acc.sharedSecret, 1_700_000_000L, "conf")
         check(!confHash.isNullOrBlank() && confHash.length == 28 && confHash.endsWith("="))
+
+        // Batch-parsed accounts within the same millisecond must receive distinct IDs
+        val ids = (1..20).mapNotNull { SteamTotp.parseOtpAuthUri(uri)?.id }.toSet()
+        check(ids.size == 20) { "Expected 20 unique otpauth IDs, got ${ids.size}" }
     }
 }

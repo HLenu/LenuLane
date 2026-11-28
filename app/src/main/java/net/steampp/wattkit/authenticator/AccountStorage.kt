@@ -9,6 +9,7 @@ import android.util.Log
 import org.json.JSONArray
 import org.json.JSONObject
 import java.security.KeyStore
+import java.util.UUID
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -94,8 +95,10 @@ object KeystoreCrypto {
  */
 class AccountStorage private constructor(context: Context) {
     companion object {
+        private const val TAG = "AccountStorage"
         private const val PREFS_NAME = "wattkit_steam_accounts"
         private const val KEY_BLOB = "accounts_blob"
+        private const val KEY_BLOB_BACKUP = "accounts_blob_backup"
         private const val KEY_LEGACY_JSON = "accounts_json"
 
         @Volatile
@@ -133,9 +136,18 @@ class AccountStorage private constructor(context: Context) {
             .apply()
     }
 
+    @Volatile
+    private var lastReadDecryptFailed = false
+
+    fun hasDecryptionError(): Boolean = lastReadDecryptFailed
+
     @Synchronized
     fun addAccount(account: SteamAccount) {
         val current = readAccounts().toMutableList()
+        if (lastReadDecryptFailed) {
+            Log.e(TAG, "Refusing to overwrite encrypted account blob after decryption failure")
+            return
+        }
         current.removeAll { it.accountName.equals(account.accountName, ignoreCase = true) }
         current.add(account)
         saveAccounts(current)
@@ -144,6 +156,10 @@ class AccountStorage private constructor(context: Context) {
     @Synchronized
     fun removeAccount(id: String) {
         val current = readAccounts().toMutableList()
+        if (lastReadDecryptFailed) {
+            Log.e(TAG, "Refusing to overwrite encrypted account blob after decryption failure")
+            return
+        }
         current.removeAll { it.id == id }
         saveAccounts(current)
     }
@@ -156,7 +172,7 @@ class AccountStorage private constructor(context: Context) {
             val accountName = obj.optString("account_name", "Steam Account")
             val identitySecret = obj.optString("identity_secret", "")
             SteamAccount(
-                id = System.currentTimeMillis().toString(),
+                id = UUID.randomUUID().toString(),
                 accountName = accountName,
                 sharedSecret = sharedSecret,
                 identitySecret = identitySecret
@@ -219,12 +235,19 @@ class AccountStorage private constructor(context: Context) {
     private fun readAccounts(): List<SteamAccount> {
         val list = mutableListOf<SteamAccount>()
 
+        lastReadDecryptFailed = false
         // 1. Encrypted blob (current format)
         val blob = prefs.getString(KEY_BLOB, null)
         if (blob != null) {
             val plain = KeystoreCrypto.decrypt(blob)
             if (plain != null) {
                 parseAccounts(String(plain, Charsets.UTF_8))?.let { return it }
+            } else {
+                lastReadDecryptFailed = true
+                if (!prefs.contains(KEY_BLOB_BACKUP)) {
+                    prefs.edit().putString(KEY_BLOB_BACKUP, blob).apply()
+                }
+                Log.e(TAG, "Encrypted Steam account blob failed to decrypt; preserved raw blob without overwriting")
             }
             // fall through to legacy on corruption so users don't lose accounts
         }
@@ -250,7 +273,7 @@ class AccountStorage private constructor(context: Context) {
                 val obj = jsonArray.getJSONObject(i)
                 list.add(
                     SteamAccount(
-                        id = obj.optString("id", System.currentTimeMillis().toString()),
+                        id = obj.optString("id").ifBlank { UUID.randomUUID().toString() },
                         accountName = obj.optString("account_name", "Steam User"),
                         sharedSecret = obj.optString("shared_secret", ""),
                         identitySecret = obj.optString("identity_secret", "")

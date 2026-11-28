@@ -45,6 +45,8 @@ class WattVpnService : VpnService() {
     private var smartDnsEngine: SmartDnsEngine? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private val physicalNetworks = ConcurrentHashMap<Network, NetworkCapabilities>()
+    @Volatile
+    private var currentUnderlyingNetwork: Network? = null
 
     private val serviceScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private var trafficJob: Job? = null
@@ -237,6 +239,7 @@ class WattVpnService : VpnService() {
         if (collectedDns.isNotEmpty()) {
             dnsEngine.updateUpstreamServers(collectedDns)
         }
+        currentUnderlyingNetwork = preferred
         if (preferred != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1) {
             setUnderlyingNetworks(arrayOf(preferred))
             _networkStatus.value = formatNetworkLabel(physicalNetworks[preferred])
@@ -277,6 +280,7 @@ class WattVpnService : VpnService() {
             override fun onLost(network: Network) {
                 physicalNetworks.remove(network)
                 if (physicalNetworks.isEmpty()) {
+                    currentUnderlyingNetwork = null
                     _networkStatus.value = "等待物理网络恢复..."
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1) {
                         setUnderlyingNetworks(null)
@@ -302,13 +306,18 @@ class WattVpnService : VpnService() {
 
         if (activeEntry != null) {
             val net = activeEntry.key
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1) {
-                setUnderlyingNetworks(arrayOf(net))
+            val networkChanged = net != currentUnderlyingNetwork
+            if (networkChanged) {
+                currentUnderlyingNetwork = net
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1) {
+                    setUnderlyingNetworks(arrayOf(net))
+                }
+                DoHResolver.clearCache()
+                dnsEngine.clearCache()
             }
             cm.getLinkProperties(net)?.let { lp ->
                 dnsEngine.updateUpstreamServers(extractIpv4Dns(lp))
             }
-            DoHResolver.clearCache()
             _networkStatus.value = formatNetworkLabel(activeEntry.value)
         }
     }
@@ -321,6 +330,7 @@ class WattVpnService : VpnService() {
             cm.unregisterNetworkCallback(cb)
         } catch (_: Exception) {}
         physicalNetworks.clear()
+        currentUnderlyingNetwork = null
     }
 
     private fun extractIpv4Dns(lp: LinkProperties): List<String> =

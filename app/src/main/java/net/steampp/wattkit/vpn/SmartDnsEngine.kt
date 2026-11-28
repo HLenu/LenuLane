@@ -167,11 +167,16 @@ class SmartDnsEngine(
                 val target = InetAddress.getByName(dnsIp)
                 socket.send(DatagramPacket(queryBytes, length, target, 53))
                 val recvBuf = ByteArray(2048)
-                val recvPkt = DatagramPacket(recvBuf, recvBuf.size)
-                socket.receive(recvPkt)
-                if (recvPkt.length >= 12) {
-                    lastGoodUpstream = dnsIp
-                    return recvBuf.copyOf(recvPkt.length)
+                for (attempt in 0 until 3) {
+                    val recvPkt = DatagramPacket(recvBuf, recvBuf.size)
+                    socket.receive(recvPkt)
+                    if (recvPkt.length >= 12 &&
+                        recvBuf[0] == queryBytes[0] &&
+                        recvBuf[1] == queryBytes[1]
+                    ) {
+                        lastGoodUpstream = dnsIp
+                        return recvBuf.copyOf(recvPkt.length)
+                    }
                 }
             } catch (_: Exception) {
                 if (lastGoodUpstream == dnsIp) {

@@ -803,49 +803,60 @@ class TunPacketEngine(
         }
 
         private fun sendDownstreamSegment(buf: ByteArray, offset: Int, length: Int) {
-            val segSeq: Long
-            val ackSnap: Long
-            var timeoutRetransmit: ByteArray? = null
+            var segSeq = 0L
+            var ackSnap = 0L
             val winSize = advertisedReceiveWindow()
 
-            synchronized(stateLock) {
-                var waitedMs = 0L
-                while (!closed && waitedMs < 500L) {
+            var waitedMs = 0L
+            while (true) {
+                var retransmitNow: ByteArray? = null
+                var ready = false
+                synchronized(stateLock) {
+                    if (closed) return
                     val maxInFlight = if (hasReceivedAck) {
                         effectiveClientWindow.coerceAtMost(MAX_IN_FLIGHT_BYTES)
                     } else {
                         65535
                     }
                     val inFlight = seqDiff(serverNextSeq, lastAckFromClient)
-                    if (maxInFlight > 0 && inFlight < maxInFlight) {
-                        break
+                    if (maxInFlight > 0 && inFlight < maxInFlight && unackedSegments.size < MAX_UNACKED_SEGMENTS) {
+                        val now = System.currentTimeMillis()
+                        lastActivityMs = now
+                        segSeq = serverNextSeq
+                        ackSnap = clientNextSeq
+                        serverNextSeq = (serverNextSeq + length) and 0xFFFFFFFFL
+                        ready = true
+                    } else {
+                        if (waitedMs >= IDLE_TIMEOUT_MS) {
+                            forceClose()
+                            return
+                        }
+                        if (waitedMs > 0L && waitedMs % RTO_BASE_MS == 0L && unackedSegments.isNotEmpty()) {
+                            val head = unackedSegments.first()
+                            head.sentAtMs = System.currentTimeMillis()
+                            retransmitNow = head.packet
+                        } else {
+                            val step = 50L
+                            try {
+                                stateLock.wait(step)
+                            } catch (_: InterruptedException) {
+                                return
+                            }
+                            waitedMs += step
+                        }
                     }
-                    if (maxInFlight == 0 && waitedMs >= 250L) {
-                        break
-                    }
-                    val step = 50L
+                }
+                if (ready) break
+                if (retransmitNow != null) {
+                    writeTunPacket(retransmitNow!!)
                     try {
-                        stateLock.wait(step)
+                        Thread.sleep(50L)
                     } catch (_: InterruptedException) {
                         return
                     }
-                    waitedMs += step
-                    if (!closed && waitedMs >= 250L && unackedSegments.isNotEmpty()) {
-                        val head = unackedSegments.first()
-                        head.sentAtMs = System.currentTimeMillis()
-                        timeoutRetransmit = head.packet
-                        break
-                    }
+                    waitedMs += 50L
                 }
-                if (closed) return
-                val now = System.currentTimeMillis()
-                lastActivityMs = now
-                segSeq = serverNextSeq
-                ackSnap = clientNextSeq
-                serverNextSeq = (serverNextSeq + length) and 0xFFFFFFFFL
             }
-
-            timeoutRetransmit?.let { writeTunPacket(it) }
 
             val tcpPkt = PacketChecksum.buildIpv4TcpPacket(
                 srcIp = key.dstIp,
@@ -863,9 +874,6 @@ class TunPacketEngine(
             val sentNow = System.currentTimeMillis()
             synchronized(stateLock) {
                 if (!closed) {
-                    while (unackedSegments.size >= MAX_UNACKED_SEGMENTS) {
-                        unackedSegments.removeFirst()
-                    }
                     unackedSegments.addLast(SentSegment((segSeq + length) and 0xFFFFFFFFL, tcpPkt, sentNow))
                 }
             }

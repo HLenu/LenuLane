@@ -7,6 +7,7 @@ import net.steampp.wattkit.vpn.DnsPacketCodec
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.atomic.AtomicLong
@@ -39,8 +40,9 @@ class LocalProxyServer(
         isRunning = true
         scope.launch {
             try {
-                serverSocket = ServerSocket(port, 256, InetAddress.getByName("127.0.0.1")).apply {
+                serverSocket = ServerSocket().apply {
                     reuseAddress = true
+                    bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), port), 256)
                 }
                 Log.i(tag, "Local SOCKS5/HTTP proxy listening on 127.0.0.1:$port")
 
