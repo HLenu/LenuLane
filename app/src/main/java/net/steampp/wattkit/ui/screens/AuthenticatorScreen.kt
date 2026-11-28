@@ -35,6 +35,7 @@ import net.steampp.wattkit.authenticator.AccountStorage
 import net.steampp.wattkit.authenticator.SteamAccount
 import net.steampp.wattkit.authenticator.SteamTotp
 import net.steampp.wattkit.ui.cupertino.*
+import java.util.UUID
 
 @Composable
 fun AuthenticatorScreen() {
@@ -48,13 +49,13 @@ fun AuthenticatorScreen() {
         val hasLegacyFake = loaded.any {
             it.id == "demo_account" && it.sharedSecret == "gU1+wY9vGf5k5a1l2x3y4z5w6e7="
         }
-        if (hasLegacyFake) {
-            storage.removeAccount("demo_account")
+        if (hasLegacyFake && storage.removeAccount("demo_account")) {
             mutableStateOf(storage.getAccounts())
         } else {
             mutableStateOf(loaded)
         }
     }
+    var hasDecryptError by remember { mutableStateOf(storage.hasDecryptionError()) }
     var selectedIndex by remember { mutableIntStateOf(0) }
     var showManualAddDialog by remember { mutableStateOf(false) }
     var showMaFileDialog by remember { mutableStateOf(false) }
@@ -142,6 +143,37 @@ fun AuthenticatorScreen() {
                 subtitle = "独立运行 · Keystore 硬件加密隔离与 Valve 时钟同步"
             )
             Spacer(modifier = Modifier.height(6.dp))
+        }
+
+        if (hasDecryptError) {
+            item {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = CupertinoColors.systemRed.copy(alpha = 0.10f),
+                    border = BorderStroke(0.5.dp, CupertinoColors.systemRed.copy(alpha = 0.4f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Warning,
+                            contentDescription = null,
+                            tint = CupertinoColors.systemRed,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Text(
+                            text = "Keystore 密钥库解密失败，已保留原始加密数据并暂时锁定写入，防止覆盖已有令牌。",
+                            fontSize = 12.sp,
+                            lineHeight = 17.sp,
+                            color = CupertinoColors.systemRed
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(12.dp))
+            }
         }
 
         if (activeAccount == null) {
@@ -281,10 +313,15 @@ fun AuthenticatorScreen() {
                                         accountName = "RFC 测试令牌 (验证用)",
                                         sharedSecret = "CNcj+i4xMTIyMzM0NDU1Njc3ODg5OTAw"
                                     )
-                                    storage.addAccount(testAcc)
-                                    accounts = storage.getAccounts()
-                                    selectedIndex = accounts.indexOfFirst { it.id == testAcc.id }.coerceAtLeast(0)
-                                    Toast.makeText(context, "已加载测试向量令牌，可随时删除", Toast.LENGTH_SHORT).show()
+                                    val saved = storage.addAccount(testAcc)
+                                    hasDecryptError = storage.hasDecryptionError()
+                                    if (saved) {
+                                        accounts = storage.getAccounts()
+                                        selectedIndex = accounts.indexOfFirst { it.id == testAcc.id }.coerceAtLeast(0)
+                                        Toast.makeText(context, "已加载测试向量令牌，可随时删除", Toast.LENGTH_SHORT).show()
+                                    } else {
+                                        Toast.makeText(context, "加密库解密异常，已拒绝写入以保护原数据", Toast.LENGTH_LONG).show()
+                                    }
                                 }
                                 .padding(horizontal = 10.dp, vertical = 6.dp)
                         )
@@ -548,12 +585,17 @@ fun AuthenticatorScreen() {
                                     Spacer(modifier = Modifier.width(8.dp))
                                     IconButton(
                                         onClick = {
-                                            storage.removeAccount(acc.id)
-                                            accounts = storage.getAccounts()
-                                            if (selectedIndex >= accounts.size) {
-                                                selectedIndex = (accounts.size - 1).coerceAtLeast(0)
+                                            val removed = storage.removeAccount(acc.id)
+                                            hasDecryptError = storage.hasDecryptionError()
+                                            if (removed) {
+                                                accounts = storage.getAccounts()
+                                                if (selectedIndex >= accounts.size) {
+                                                    selectedIndex = (accounts.size - 1).coerceAtLeast(0)
+                                                }
+                                                Toast.makeText(context, "已删除账号 ${acc.accountName}", Toast.LENGTH_SHORT).show()
+                                            } else {
+                                                Toast.makeText(context, "加密库解密异常，已拒绝修改以保护原数据", Toast.LENGTH_LONG).show()
                                             }
-                                            Toast.makeText(context, "已删除账号 ${acc.accountName}", Toast.LENGTH_SHORT).show()
                                         },
                                         modifier = Modifier.size(28.dp)
                                     ) {
@@ -674,15 +716,20 @@ fun AuthenticatorScreen() {
                             Toast.makeText(context, "Shared Secret 不是有效的 Base64 私钥", Toast.LENGTH_LONG).show()
                         } else {
                             val newAcc = SteamAccount(
-                                id = "steam_${System.currentTimeMillis()}",
+                                id = "steam_${UUID.randomUUID()}",
                                 accountName = inputName.trim(),
                                 sharedSecret = inputSecret.trim()
                             )
-                            storage.addAccount(newAcc)
-                            accounts = storage.getAccounts()
-                            selectedIndex = accounts.indexOfFirst { it.id == newAcc.id }.coerceAtLeast(0)
-                            showManualAddDialog = false
-                            Toast.makeText(context, "已加密保存令牌账号", Toast.LENGTH_SHORT).show()
+                            val saved = storage.addAccount(newAcc)
+                            hasDecryptError = storage.hasDecryptionError()
+                            if (saved) {
+                                accounts = storage.getAccounts()
+                                selectedIndex = accounts.indexOfFirst { it.id == newAcc.id }.coerceAtLeast(0)
+                                showManualAddDialog = false
+                                Toast.makeText(context, "已加密保存令牌账号", Toast.LENGTH_SHORT).show()
+                            } else {
+                                Toast.makeText(context, "加密库解密异常，已拒绝写入以保护原数据", Toast.LENGTH_LONG).show()
+                            }
                         }
                     }
                 ) {
@@ -732,11 +779,14 @@ fun AuthenticatorScreen() {
                 TextButton(
                     onClick = {
                         val imported = storage.importFlexibleText(inputJson)
+                        hasDecryptError = storage.hasDecryptionError()
                         if (imported > 0) {
                             accounts = storage.getAccounts()
                             selectedIndex = (accounts.size - 1).coerceAtLeast(0)
                             showMaFileDialog = false
                             Toast.makeText(context, "已成功导入 $imported 个令牌账号", Toast.LENGTH_SHORT).show()
+                        } else if (hasDecryptError) {
+                            Toast.makeText(context, "加密库解密异常，已拒绝导入以保护原数据", Toast.LENGTH_LONG).show()
                         } else {
                             Toast.makeText(context, "格式解析失败或 secret 无效", Toast.LENGTH_LONG).show()
                         }

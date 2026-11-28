@@ -1,12 +1,19 @@
 package net.steampp.wattkit.vpn
 
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import net.steampp.wattkit.authenticator.SteamTotp
 import net.steampp.wattkit.proxy.DoHResolver
 import net.steampp.wattkit.proxy.ProxyConnectionDispatcher
 import org.junit.Test
 import java.io.IOException
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.util.concurrent.atomic.AtomicInteger
 
 class DnsAndFakeIpTest {
     @Test fun fakeIpPoolAllocatesInRfc2544SubnetAndLooksUpDomain() {
@@ -48,6 +55,80 @@ class DnsAndFakeIpTest {
         val ipF = pool.allocate("f.example.com")
         check(ipF == ipA) { "After release, oldest inactive IP A should be eligible for eviction" }
         check(pool.lookupDomain(ipF) == "f.example.com")
+    }
+
+    @Test fun fakeIpPoolCoversFullRfc2544Slash15Capacity() {
+        // 198.18.0.10 .. 198.19.255.250 has 131,057 slots; 100,000 must be accepted.
+        val pool = FakeIpPool(maxEntries = 100_000)
+        val ip = pool.allocate("full-range.example.com")
+        check(FakeIpPool.isFakeIp(ip))
+        check(pool.lookupDomain(ip) == "full-range.example.com")
+    }
+
+    @Test fun happyEyeballsCancelsBlockingSocketPrimaryImmediately() = runBlocking {
+        ServerSocket(0, 2, InetAddress.getByName("127.0.0.1")).use { blackhole ->
+            val accepted = mutableListOf<Socket>()
+            val acceptThread = Thread {
+                try {
+                    accepted += blackhole.accept()
+                } catch (_: Exception) {}
+            }.apply { start() }
+
+            try {
+                val primaryClosed = AtomicInteger(0)
+                val t0 = System.currentTimeMillis()
+                val res = ProxyConnectionDispatcher.raceStaggeredPair(
+                    staggerMs = 40L,
+                    primary = {
+                        val sock = Socket("127.0.0.1", blackhole.localPort).apply { soTimeout = 30_000 }
+                        val watcher = launch(Dispatchers.Unconfined) {
+                            try {
+                                awaitCancellation()
+                            } finally {
+                                primaryClosed.incrementAndGet()
+                                try { sock.close() } catch (_: Exception) {}
+                            }
+                        }
+                        try {
+                            sock.getInputStream().read(ByteArray(16))
+                            "primary"
+                        } finally {
+                            watcher.cancel()
+                        }
+                    },
+                    secondary = {
+                        delay(20L)
+                        "secondary-fast"
+                    }
+                )
+                val elapsed = System.currentTimeMillis() - t0
+                check(res.getOrNull() == "secondary-fast") { "Expected secondary-fast, got $res" }
+                check(elapsed < 1000L) { "Blocking primary stalled Happy Eyeballs for ${elapsed}ms" }
+                check(primaryClosed.get() == 1) { "Expected primary socket to be closed immediately on cancel" }
+            } finally {
+                accepted.forEach { try { it.close() } catch (_: Exception) {} }
+                acceptThread.join(500)
+            }
+        }
+    }
+
+    @Test fun happyEyeballsDiscardsExtraWinnerWhenBothSucceedSimultaneously() = runBlocking {
+        val discarded = AtomicInteger(0)
+        val res = ProxyConnectionDispatcher.raceStaggeredPair(
+            staggerMs = 0L,
+            primary = {
+                delay(15L)
+                "win-a"
+            },
+            secondary = {
+                delay(15L)
+                "win-b"
+            },
+            onDiscard = { discarded.incrementAndGet() }
+        )
+        check(res.isSuccess)
+        // Allow losing coroutine to settle; discarded count is 0 (cancelled before finish) or 1 (finished and discarded).
+        check(discarded.get() in 0..1)
     }
 
     @Test fun happyEyeballsStaggeredPairPrefersFastSecondaryWhenPrimaryStalls() = runBlocking {

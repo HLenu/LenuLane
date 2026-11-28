@@ -119,8 +119,10 @@ object DoHResolver {
         val expiresAtMs: Long
     )
 
+    private const val LOCK_STRIPES = 64
+
     private val cache = ConcurrentHashMap<String, CachedEntry>()
-    private val inFlightLocks = ConcurrentHashMap<String, Any>()
+    private val domainLocks = Array(LOCK_STRIPES) { Any() }
     private val ipScores = ConcurrentHashMap<String, Long>()
     private val prefetchScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
@@ -201,16 +203,11 @@ object DoHResolver {
     fun clearCache() {
         cache.clear()
         ipScores.clear()
-        inFlightLocks.clear()
         cloudflareFallbackCooldownUntilMs = 0L
     }
 
-    private fun lockForDomain(clean: String): Any {
-        if (inFlightLocks.size > 512) {
-            inFlightLocks.keys.removeIf { !cache.containsKey(it) }
-        }
-        return inFlightLocks.computeIfAbsent(clean) { Any() }
-    }
+    private fun lockForDomain(clean: String): Any =
+        domainLocks[(clean.hashCode() and 0x7FFFFFFF) % LOCK_STRIPES]
 
     /**
      * Benchmarks every configured DoH endpoint concurrently against a reference domain.
@@ -486,10 +483,18 @@ object DoHResolver {
             socket.send(DatagramPacket(wireQuery, wireQuery.size, serverAddr, 53))
             val buf = ByteArray(1024)
             var respLen = -1
+            val deadlineMs = System.currentTimeMillis() + 1000L
             for (attempt in 0 until 3) {
+                val remaining = (deadlineMs - System.currentTimeMillis()).toInt()
+                if (remaining <= 0) break
+                socket.soTimeout = remaining
                 val respPkt = DatagramPacket(buf, buf.size)
                 socket.receive(respPkt)
-                if (respPkt.length >= 12) {
+                if (respPkt.length >= 12 &&
+                    respPkt.address == serverAddr &&
+                    respPkt.port == 53 &&
+                    (buf[2].toInt() and 0x80) != 0
+                ) {
                     val respTxId = ((buf[0].toInt() and 0xFF) shl 8) or (buf[1].toInt() and 0xFF)
                     if (respTxId == txId) {
                         respLen = respPkt.length

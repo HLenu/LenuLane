@@ -1,21 +1,14 @@
 # LenuLane ProGuard/R8 rules.
+# Note: OkHttp 4.12 (okhttp3.pro), kotlinx-coroutines 1.8 (coroutines.pro), and
+# Android manifest entry points (aapt_rules.txt) ship their own consumer keep rules.
 
-# --- OkHttp & Okio ---
--dontwarn okhttp3.**
--dontwarn okio.**
+# --- Optional TLS providers referenced by OkHttp ---
 -dontwarn org.conscrypt.**
 -dontwarn org.bouncycastle.**
 -dontwarn org.openjsse.**
 -dontwarn javax.annotation.**
--keepnames class okhttp3.internal.publicinterface.PublicInterface.** { *; }
 
-# --- Keep Android components & VPN service entry points ---
--keep class net.steampp.wattkit.App { *; }
--keep class net.steampp.wattkit.MainActivity { *; }
--keep class net.steampp.wattkit.vpn.WattVpnService { *; }
-
-# --- Kotlin coroutines ---
--dontwarn kotlinx.coroutines.**
--keepclassmembers class kotlinx.coroutines.** {
-    volatile <fields>;
-}
+# --- Keep Android entry-point constructors explicitly ---
+-keep class net.steampp.wattkit.App { <init>(); }
+-keep class net.steampp.wattkit.MainActivity { <init>(); }
+-keep class net.steampp.wattkit.vpn.WattVpnService { <init>(); }

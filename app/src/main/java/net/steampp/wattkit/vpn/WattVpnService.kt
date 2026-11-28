@@ -37,6 +37,7 @@ import java.util.concurrent.ConcurrentHashMap
 class WattVpnService : VpnService() {
     private val tag = "WattVpnService"
     private val lifecycleLock = Any()
+    private val networkStateLock = Any()
 
     private var vpnInterface: ParcelFileDescriptor? = null
     private var tunEngine: TunPacketEngine? = null
@@ -184,13 +185,14 @@ class WattVpnService : VpnService() {
         val selectedPkgs = RuleManager.selectedAppPackages.value.filter { it != packageName }
         when (splitMode) {
             AppSplitMode.ONLY_SELECTED -> {
-                if (selectedPkgs.isNotEmpty()) {
-                    for (pkg in selectedPkgs) {
-                        try {
-                            builder.addAllowedApplication(pkg)
-                        } catch (_: Exception) {}
-                    }
-                } else {
+                var addedCount = 0
+                for (pkg in selectedPkgs) {
+                    try {
+                        builder.addAllowedApplication(pkg)
+                        addedCount++
+                    } catch (_: Exception) {}
+                }
+                if (addedCount == 0) {
                     try {
                         builder.addDisallowedApplication(packageName)
                     } catch (_: Exception) {}
@@ -274,20 +276,25 @@ class WattVpnService : VpnService() {
             override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
                 val caps = cm.getNetworkCapabilities(network) ?: return
                 if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return
-                dnsEngine.updateUpstreamServers(extractIpv4Dns(linkProperties))
+                val active = currentUnderlyingNetwork
+                if (active == null || active == network) {
+                    dnsEngine.updateUpstreamServers(extractIpv4Dns(linkProperties))
+                }
             }
 
             override fun onLost(network: Network) {
-                physicalNetworks.remove(network)
-                if (physicalNetworks.isEmpty()) {
-                    currentUnderlyingNetwork = null
-                    _networkStatus.value = "等待物理网络恢复..."
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1) {
-                        setUnderlyingNetworks(null)
+                synchronized(networkStateLock) {
+                    physicalNetworks.remove(network)
+                    if (physicalNetworks.isEmpty()) {
+                        currentUnderlyingNetwork = null
+                        _networkStatus.value = "等待物理网络恢复..."
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1) {
+                            setUnderlyingNetworks(null)
+                        }
+                        return
                     }
-                } else {
-                    applyPhysicalNetworkChange(cm, dnsEngine)
                 }
+                applyPhysicalNetworkChange(cm, dnsEngine)
             }
         }
 
@@ -300,25 +307,27 @@ class WattVpnService : VpnService() {
     }
 
     private fun applyPhysicalNetworkChange(cm: ConnectivityManager, dnsEngine: SmartDnsEngine) {
-        val activeEntry = physicalNetworks.entries.firstOrNull {
-            it.value.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-        } ?: physicalNetworks.entries.firstOrNull()
+        synchronized(networkStateLock) {
+            val activeEntry = physicalNetworks.entries.firstOrNull {
+                it.value.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+            } ?: physicalNetworks.entries.firstOrNull()
 
-        if (activeEntry != null) {
-            val net = activeEntry.key
-            val networkChanged = net != currentUnderlyingNetwork
-            if (networkChanged) {
-                currentUnderlyingNetwork = net
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1) {
-                    setUnderlyingNetworks(arrayOf(net))
+            if (activeEntry != null) {
+                val net = activeEntry.key
+                val networkChanged = net != currentUnderlyingNetwork
+                if (networkChanged) {
+                    currentUnderlyingNetwork = net
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1) {
+                        setUnderlyingNetworks(arrayOf(net))
+                    }
+                    DoHResolver.clearCache()
+                    dnsEngine.clearCache()
                 }
-                DoHResolver.clearCache()
-                dnsEngine.clearCache()
+                cm.getLinkProperties(net)?.let { lp ->
+                    dnsEngine.updateUpstreamServers(extractIpv4Dns(lp))
+                }
+                _networkStatus.value = formatNetworkLabel(activeEntry.value)
             }
-            cm.getLinkProperties(net)?.let { lp ->
-                dnsEngine.updateUpstreamServers(extractIpv4Dns(lp))
-            }
-            _networkStatus.value = formatNetworkLabel(activeEntry.value)
         }
     }
 

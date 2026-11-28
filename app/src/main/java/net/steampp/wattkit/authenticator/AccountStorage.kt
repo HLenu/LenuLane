@@ -142,26 +142,28 @@ class AccountStorage private constructor(context: Context) {
     fun hasDecryptionError(): Boolean = lastReadDecryptFailed
 
     @Synchronized
-    fun addAccount(account: SteamAccount) {
+    fun addAccount(account: SteamAccount): Boolean {
         val current = readAccounts().toMutableList()
         if (lastReadDecryptFailed) {
             Log.e(TAG, "Refusing to overwrite encrypted account blob after decryption failure")
-            return
+            return false
         }
         current.removeAll { it.accountName.equals(account.accountName, ignoreCase = true) }
         current.add(account)
         saveAccounts(current)
+        return true
     }
 
     @Synchronized
-    fun removeAccount(id: String) {
+    fun removeAccount(id: String): Boolean {
         val current = readAccounts().toMutableList()
         if (lastReadDecryptFailed) {
             Log.e(TAG, "Refusing to overwrite encrypted account blob after decryption failure")
-            return
+            return false
         }
         current.removeAll { it.id == id }
         saveAccounts(current)
+        return true
     }
 
     fun parseMaFile(jsonStr: String): SteamAccount? {
@@ -202,34 +204,40 @@ class AccountStorage private constructor(context: Context) {
         val trimmed = rawInput.trim()
         if (trimmed.isEmpty()) return 0
 
-        if (trimmed.startsWith("[")) {
-            val parsedList = parseAccounts(trimmed)
-                ?.filter { SteamTotp.isValidBase64Secret(it.sharedSecret) }
-                ?: emptyList()
-            for (acc in parsedList) {
-                addAccount(acc)
-            }
-            return parsedList.size
-        }
-
-        if (trimmed.startsWith("{")) {
-            val single = parseMaFile(trimmed)
-            if (single != null && SteamTotp.isValidBase64Secret(single.sharedSecret)) {
-                addAccount(single)
-                return 1
-            }
+        val current = readAccounts().toMutableList()
+        if (lastReadDecryptFailed) {
+            Log.e(TAG, "Refusing to import accounts while existing encrypted vault cannot be decrypted")
             return 0
         }
 
-        var count = 0
-        for (line in trimmed.lineSequence()) {
-            val otp = SteamTotp.parseOtpAuthUri(line)
-            if (otp != null) {
-                addAccount(otp)
-                count++
+        val toImport: List<SteamAccount> = when {
+            trimmed.startsWith("[") -> {
+                parseAccounts(trimmed)
+                    ?.filter { SteamTotp.isValidBase64Secret(it.sharedSecret) }
+                    ?: emptyList()
+            }
+            trimmed.startsWith("{") -> {
+                val single = parseMaFile(trimmed)
+                if (single != null && SteamTotp.isValidBase64Secret(single.sharedSecret)) {
+                    listOf(single)
+                } else {
+                    emptyList()
+                }
+            }
+            else -> {
+                trimmed.lineSequence()
+                    .mapNotNull { SteamTotp.parseOtpAuthUri(it) }
+                    .toList()
             }
         }
-        return count
+
+        if (toImport.isEmpty()) return 0
+        for (acc in toImport) {
+            current.removeAll { it.accountName.equals(acc.accountName, ignoreCase = true) }
+            current.add(acc)
+        }
+        saveAccounts(current)
+        return toImport.size
     }
 
     private fun readAccounts(): List<SteamAccount> {
@@ -242,14 +250,15 @@ class AccountStorage private constructor(context: Context) {
             val plain = KeystoreCrypto.decrypt(blob)
             if (plain != null) {
                 parseAccounts(String(plain, Charsets.UTF_8))?.let { return it }
-            } else {
-                lastReadDecryptFailed = true
-                if (!prefs.contains(KEY_BLOB_BACKUP)) {
-                    prefs.edit().putString(KEY_BLOB_BACKUP, blob).apply()
-                }
-                Log.e(TAG, "Encrypted Steam account blob failed to decrypt; preserved raw blob without overwriting")
             }
-            // fall through to legacy on corruption so users don't lose accounts
+            // Either Keystore decryption failed or decrypted JSON was corrupted;
+            // preserve the raw blob untouched and refuse destructive overwrites.
+            lastReadDecryptFailed = true
+            if (!prefs.contains(KEY_BLOB_BACKUP)) {
+                prefs.edit().putString(KEY_BLOB_BACKUP, blob).apply()
+            }
+            Log.e(TAG, "Encrypted Steam account blob failed to decrypt or parse; preserved raw blob without overwriting")
+            return list
         }
 
         // 2. Legacy plaintext JSON (pre-encryption format), migrate if found

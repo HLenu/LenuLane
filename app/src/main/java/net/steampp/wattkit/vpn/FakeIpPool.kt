@@ -11,9 +11,9 @@ class FakeIpPool(
     private val maxEntries: Int = DEFAULT_MAX_ENTRIES
 ) {
     companion object {
-        // Range: 198.18.0.10 .. 198.19.255.250 (~131,050 slots)
+        // Range: 198.18.0.10 .. 198.19.255.250 (131,057 slots)
         private const val START_IP: Int = (198 shl 24) or (18 shl 16) or 10
-        private const val END_IP: Int = (198 shl 24) or (18 shl 16) or (255 shl 8) or 250
+        private const val END_IP: Int = (198 shl 24) or (19 shl 16) or (255 shl 8) or 250
         private const val TOTAL_SLOTS: Int = END_IP - START_IP + 1
         private const val DEFAULT_MAX_ENTRIES = 4096
         private const val MAX_SNOOP_ENTRIES = 2048
