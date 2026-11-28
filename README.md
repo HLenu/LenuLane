@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/HLenu/LenuLane/releases/latest"><b>下载最新正式版 (v1.4.0)</b></a>
+  <a href="https://github.com/HLenu/LenuLane/releases/latest"><b>下载最新正式版 (v1.4.1)</b></a>
   &nbsp;·&nbsp;
   <a href="https://github.com/HLenu/LenuLane/releases">全部版本</a>
   &nbsp;·&nbsp;
@@ -31,7 +31,7 @@
 ## 核心功能
 
 ### 1. 进程内高吞吐 TUN 转发引擎
-- **纯 Kotlin 网络内核（`TunPacketEngine`）**：不依赖重型 Go 运行时或外部 `tun2socks` 子进程，APK 体积仅 `~10.5 MB`，全架构通用且零 `.so` 崩溃风险。
+- **纯 Kotlin 网络内核（`TunPacketEngine`）**：不依赖重型 Go 运行时或外部 `tun2socks` 子进程，开启 R8 压缩后 APK 体积仅 `~1.40 MB`，全架构通用且零 `.so` 崩溃风险。
 - **RFC 7323 TCP 窗口缩放**：支持 `WSOPT` 协商，将单流滑动窗口上限由 `64 KB` 提升至 `512 KB`，显著提升跨境高 RTT 链路下的大文件与静态资源吞吐。
 - **后台主动 RTO 与零空载功耗**：基于 `Os.poll` + `Os.pipe()` 阻塞唤醒与 `Os.write()` 直写，空载 CPU 占用 `0.0%`；内置 250ms 周期 RTO 超时重传与半开/僵尸会话回收。
 - **双协议本地代理**：同步提供 `127.0.0.1:28282` 本地 **SOCKS5 / HTTP CONNECT** 监听端口。
@@ -61,11 +61,11 @@
 | 项目 | 说明 |
 | :--- | :--- |
 | 产品名称 | **LenuLane**（原名 WattKit，保持包名 `net.steampp.wattkit` 兼容覆盖升级） |
-| 最新版本 | **v1.4.0** (`versionCode = 6`) |
+| 最新版本 | **v1.4.1** (`versionCode = 7`) |
 | 系统要求 | Android 7.0+（`minSdk 24`，`compileSdk / targetSdk 34`） |
-| 安装包体积 | `10.45 MB`（`10,960,451` 字节，无 `.so` / `.tflite` 原生冗余，无相机权限） |
+| 安装包体积 | `1.40 MB`（`1,471,152` 字节，R8 + 资源压缩，零 `.so` 原生库与相机权限） |
 | 视觉设计 | 雾蓝 `#53699A` · 浅蓝 `#8AA8DC` · 冷雾背景 `#E9EDF7` · 悬浮液态玻璃底栏 |
-| 自动化测试 | 28 个纯 JVM JUnit 4 单元测试（SNI、TLS 分片、Fake-IP、DNS 缓存、TCP 校验与 WSOPT、TOTP） |
+| 自动化测试 | 35 个纯 JVM JUnit 4 单元测试（SNI、TLS 分片、Happy Eyeballs、Fake-IP LRU、规则索引、DNS 缓存、TCP 校验与 WSOPT、TOTP） |
 
 ---
 
@@ -92,6 +92,7 @@ export WATTKIT_KEY_PASSWORD=******
 
 ## 版本历史
 
+- **[v1.4.1](https://github.com/HLenu/LenuLane/releases/tag/v1.4.1)**：正式启用 R8 代码混淆与资源压缩，APK 体积从 `10.45 MB` 骤降至 `1.40 MB`（`-86.6%`）；新增 Happy Eyeballs 并发交错建连与阻塞 Socket 立即取消、活跃会话保护的 Bounded LRU `FakeIpPool`（完整 `/15` 131,057 槽位）与无锁域名后缀规则索引；拆分 TUN 引擎四路独立协程调度器并实现接收窗口背压与 RFC 793 零窗口探测；加固 `AccountStorage` Keystore 解密保护与 UI 异常告警、DoH 分段锁与缓存上限、UDP DNS 来源与 txId 校验、Compose `collectAsStateWithLifecycle` 与共享 `OkHttpClient`。
 - **[v1.4.0](https://github.com/HLenu/LenuLane/releases/tag/v1.4.0)**：清理未使用的 ML Kit / CameraX 依赖与相机权限，APK 瘦身 `52.3%`；TUN 引擎支持 RFC 7323 512KB 滑窗、独立后台 RTO 重传与僵尸回收；新增 512 项 SmartDNS 缓存、360 DoH 与一键测速优选、自适应双模式 TLS 分片、IP EWMA 延迟排序与扩展污染过滤；新增分应用分流、自定义规则、`otpauth://` 导入与交易确认 Hash、以及加速 Hosts 生成导出。
 - **[v1.2.2](https://github.com/HLenu/LenuLane/releases/tag/v1.2.2)**：品牌焕新为 **LenuLane**，实装双 L 图标及雾蓝 `#53699A` / 浅蓝 `#8AA8DC` / `#E9EDF7` 色彩体系，首页新增双路径分流指示条。
 - **[v1.2.1](https://github.com/HLenu/LenuLane/releases/tag/v1.2.1)**：`Os.poll` + `Os.pipe()` 消除 `/dev/tun` 空载 CPU 占满与 GC 抖动，修复 `VpnService.protect()` FD 绑定与 DoH 并发去重。
