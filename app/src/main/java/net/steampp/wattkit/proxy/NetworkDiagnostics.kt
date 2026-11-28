@@ -54,6 +54,12 @@ data class HostsInspectionResult(
  * HostnameVerifier or TrustManager bypasses.
  */
 object NetworkDiagnostics {
+    private val sharedBaseClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .followRedirects(false)
+            .build()
+    }
+
     val defaultTargets = listOf(
         DiagnosticTarget("steam_community", "Steam 社区主页", "https://steamcommunity.com/", "steamcommunity.com"),
         DiagnosticTarget("steam_store", "Steam 商店主页", "https://store.steampowered.com/", "store.steampowered.com"),
@@ -216,7 +222,7 @@ object NetworkDiagnostics {
                     }
             }
 
-            val client = OkHttpClient.Builder()
+            val client = sharedBaseClient.newBuilder()
                 .socketFactory(bridgeFactory)
                 .dns(object : okhttp3.Dns {
                     override fun lookup(hostname: String): List<InetAddress> =
@@ -224,12 +230,12 @@ object NetworkDiagnostics {
                 })
                 .connectTimeout(timeoutMs, TimeUnit.MILLISECONDS)
                 .readTimeout(timeoutMs, TimeUnit.MILLISECONDS)
-                .followRedirects(false)
                 .build()
 
             val reqBuilder = Request.Builder()
                 .url(url)
                 .header("User-Agent", "LenuLane/1.4.0")
+                .header("Connection", "close")
             if (postBody != null) {
                 reqBuilder.post(postBody)
             } else {

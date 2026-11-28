@@ -72,14 +72,16 @@ fun AccelerationScreen(
     var isBenchmarkingDoh by remember { mutableStateOf(false) }
     var dohLatencies by remember { mutableStateOf<Map<DoHProvider, Long>>(emptyMap()) }
 
-    val filteredRules = remember(rules.toList(), selectedCategory, searchQuery) {
-        rules.filter { rule ->
-            val matchCategory = selectedCategory == RuleCategory.ALL || rule.category == selectedCategory
-            val matchSearch = searchQuery.isBlank() ||
-                rule.name.contains(searchQuery, ignoreCase = true) ||
-                rule.description.contains(searchQuery, ignoreCase = true) ||
-                rule.domains.any { it.contains(searchQuery, ignoreCase = true) }
-            matchCategory && matchSearch
+    val filteredRules by remember(selectedCategory, searchQuery) {
+        derivedStateOf {
+            rules.filter { rule ->
+                val matchCategory = selectedCategory == RuleCategory.ALL || rule.category == selectedCategory
+                val matchSearch = searchQuery.isBlank() ||
+                    rule.name.contains(searchQuery, ignoreCase = true) ||
+                    rule.description.contains(searchQuery, ignoreCase = true) ||
+                    rule.domains.any { it.contains(searchQuery, ignoreCase = true) }
+                matchCategory && matchSearch
+            }
         }
     }
 

@@ -8,6 +8,7 @@ import kotlinx.coroutines.runBlocking
 import net.steampp.wattkit.authenticator.SteamTotp
 import net.steampp.wattkit.proxy.DoHResolver
 import net.steampp.wattkit.proxy.ProxyConnectionDispatcher
+import net.steampp.wattkit.proxy.RuleManager
 import org.junit.Test
 import java.io.IOException
 import java.net.InetAddress
@@ -287,5 +288,31 @@ class DnsAndFakeIpTest {
         // Batch-parsed accounts within the same millisecond must receive distinct IDs
         val ids = (1..20).mapNotNull { SteamTotp.parseOtpAuthUri(uri)?.id }.toSet()
         check(ids.size == 20) { "Expected 20 unique otpauth IDs, got ${ids.size}" }
+    }
+
+    @Test fun ruleManagerLockFreeDomainIndexMatchesExactSubdomainWildcardAndPriority() {
+        check(RuleManager.findMatchingRule("steamcommunity.com")?.id == "steam_community")
+        check(RuleManager.findMatchingRule("CDN.SteamCommunity.COM.")?.id == "steam_community")
+        check(RuleManager.findMatchingRule("evilsteamcommunity.com") == null)
+
+        val added = RuleManager.addCustomRule(
+            name = "UnitTestOverride",
+            domainInput = "*.example.test, api.steampowered.com"
+        )
+        check(added)
+        val customId = RuleManager.allRules.first().id
+        try {
+            check(RuleManager.findMatchingRule("example.test")?.id == customId)
+            check(RuleManager.findMatchingRule("sub.deep.example.test")?.id == customId)
+            check(RuleManager.findMatchingRule("notexample.test") == null)
+            // Custom rule inserted at index 0 must take precedence over default steam_store rule.
+            check(RuleManager.findMatchingRule("api.steampowered.com")?.id == customId)
+
+            RuleManager.setRuleEnabled(customId, false)
+            check(RuleManager.findMatchingRule("sub.deep.example.test") == null)
+            check(RuleManager.findMatchingRule("api.steampowered.com")?.id == "steam_store")
+        } finally {
+            RuleManager.removeCustomRule(customId)
+        }
     }
 }

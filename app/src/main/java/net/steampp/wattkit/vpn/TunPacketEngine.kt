@@ -7,6 +7,7 @@ import android.system.OsConstants
 import android.system.StructPollfd
 import android.util.Log
 import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
 import net.steampp.wattkit.proxy.DoHResolver
 import net.steampp.wattkit.proxy.ProxyConnectionDispatcher
 import java.io.FileDescriptor
@@ -22,6 +23,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.collections.ArrayDeque
 
 /**
@@ -51,6 +53,8 @@ class TunPacketEngine(
         private const val HALF_OPEN_TIMEOUT_MS = 15_000L
         private const val FIN_WAIT_TIMEOUT_MS = 15_000L
         private const val IDLE_TIMEOUT_MS = 120_000L
+        private const val CLIENT_QUEUE_CAPACITY = 512
+        private const val MAX_UDP_SESSIONS = 256
         private val EOF_SENTINEL = ByteArray(0)
     }
 
@@ -74,9 +78,14 @@ class TunPacketEngine(
     @Volatile
     private var running = false
 
+    // Isolated scopes prevent blocked UDP NAT loops from starving DNS resolution or TCP RTO maintenance.
+    private val maintenanceScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
     @OptIn(ExperimentalCoroutinesApi::class)
-    private val packetDispatcher = Dispatchers.IO.limitedParallelism(64)
-    private val scope = CoroutineScope(packetDispatcher + SupervisorJob())
+    private val dnsScope = CoroutineScope(Dispatchers.IO.limitedParallelism(16) + SupervisorJob())
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val tcpScope = CoroutineScope(Dispatchers.IO.limitedParallelism(64) + SupervisorJob())
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val udpScope = CoroutineScope(Dispatchers.IO.limitedParallelism(32) + SupervisorJob())
 
     private val tcpSessions = ConcurrentHashMap<TcpKey, TunTcpSession>()
     private val udpSessions = ConcurrentHashMap<UdpKey, UdpNatSession>()
@@ -98,7 +107,7 @@ class TunPacketEngine(
         wakePipeWrite = pipeFds?.getOrNull(1)
 
         // Periodic TCP RTO retransmission & zombie session reaper (250ms tick)
-        scope.launch {
+        maintenanceScope.launch {
             var tickCount = 0
             while (running) {
                 delay(250)
@@ -235,7 +244,10 @@ class TunPacketEngine(
         udpSessions.values.forEach { it.close() }
         udpSessions.clear()
 
-        scope.cancel()
+        maintenanceScope.cancel()
+        dnsScope.cancel()
+        tcpScope.cancel()
+        udpScope.cancel()
         closeFdQuietly(wakePipeWrite); wakePipeWrite = null
         closeFdQuietly(wakePipeRead); wakePipeRead = null
     }
@@ -285,7 +297,7 @@ class TunPacketEngine(
 
                 if (dstPort == 53 && payloadLen > 0) {
                     val queryCopy = pkt.copyOfRange(payloadOffset, totalLen)
-                    scope.launch {
+                    dnsScope.launch {
                         val resp = smartDnsEngine.handleDnsQuery(queryCopy, queryCopy.size)
                         if (resp != null) {
                             val ipPkt = PacketChecksum.buildIpv4UdpPacket(
@@ -310,6 +322,12 @@ class TunPacketEngine(
                 if (payloadLen > 0) {
                     val key = UdpKey(srcIp, srcPort, dstIp, dstPort)
                     val dataCopy = pkt.copyOfRange(payloadOffset, totalLen)
+                    if (!udpSessions.containsKey(key) && udpSessions.size >= MAX_UDP_SESSIONS) {
+                        val oldest = udpSessions.entries.minByOrNull { it.value.lastActiveMs }
+                        if (oldest != null && udpSessions.remove(oldest.key, oldest.value)) {
+                            oldest.value.close()
+                        }
+                    }
                     val session = udpSessions.computeIfAbsent(key) {
                         UdpNatSession(it).also { created -> created.start() }
                     }
@@ -386,20 +404,30 @@ class TunPacketEngine(
     private inner class UdpNatSession(private val key: UdpKey) {
         @Volatile
         var lastActiveMs: Long = System.currentTimeMillis()
+        @Volatile
         private var socket: DatagramSocket? = null
+        private val sendChannel = Channel<ByteArray>(capacity = 64)
+        private var sendJob: Job? = null
         private var receiveJob: Job? = null
 
         @Volatile
         private var resolvedTarget: InetAddress? = null
 
         fun start() {
-            try {
-                val sock = DatagramSocket()
-                protectUdp(sock)
-                sock.soTimeout = 10_000
+            // Initialize socket and drain outbound datagrams sequentially off the TUN reader thread.
+            sendJob = udpScope.launch {
+                val sock = try {
+                    DatagramSocket().also {
+                        protectUdp(it)
+                        it.soTimeout = 10_000
+                    }
+                } catch (_: Exception) {
+                    udpSessions.remove(key, this@UdpNatSession)
+                    return@launch
+                }
                 socket = sock
 
-                receiveJob = scope.launch {
+                receiveJob = udpScope.launch {
                     val buf = ByteArray(4096)
                     val pkt = DatagramPacket(buf, buf.size)
                     while (running && !sock.isClosed) {
@@ -423,23 +451,28 @@ class TunPacketEngine(
                         }
                     }
                 }
-            } catch (_: Exception) {
-                udpSessions.remove(key, this)
+
+                try {
+                    for (data in sendChannel) {
+                        if (!running || sock.isClosed) break
+                        try {
+                            val addr = resolvedTarget ?: resolveDestination().also { resolvedTarget = it }
+                            if (addr != null && !sock.isClosed) {
+                                sock.send(DatagramPacket(data, data.size, addr, key.dstPort))
+                            }
+                        } catch (_: Exception) {
+                        }
+                    }
+                } finally {
+                    receiveJob?.cancel()
+                    try { sock.close() } catch (_: Exception) {}
+                }
             }
         }
 
         fun send(data: ByteArray) {
             lastActiveMs = System.currentTimeMillis()
-            val sock = socket ?: return
-            scope.launch {
-                try {
-                    val addr = resolvedTarget ?: resolveDestination().also { resolvedTarget = it }
-                    if (addr != null && !sock.isClosed) {
-                        sock.send(DatagramPacket(data, data.size, addr, key.dstPort))
-                    }
-                } catch (_: Exception) {
-                }
-            }
+            sendChannel.trySend(data)
         }
 
         private fun resolveDestination(): InetAddress? {
@@ -452,6 +485,8 @@ class TunPacketEngine(
         }
 
         fun close() {
+            sendChannel.close()
+            sendJob?.cancel()
             receiveJob?.cancel()
             try { socket?.close() } catch (_: Exception) {}
         }
@@ -500,9 +535,14 @@ class TunPacketEngine(
 
         @Volatile
         private var closed = false
+        @Volatile
+        private var eofPending = false
+        @Volatile
+        private var zeroWindowAdvertised = false
         private val fakeIpHeld = AtomicBoolean(false)
 
-        private val clientQueue = LinkedBlockingQueue<ByteArray>()
+        private val clientQueue = LinkedBlockingQueue<ByteArray>(CLIENT_QUEUE_CAPACITY)
+        private val clientQueuedBytes = AtomicInteger(0)
         private var relayJob: Job? = null
 
         private fun releaseFakeIpOnce() {
@@ -511,13 +551,56 @@ class TunPacketEngine(
             }
         }
 
+        private fun enqueueClientDataLocked(chunk: ByteArray): Boolean {
+            if (!clientQueue.offer(chunk)) return false
+            clientQueuedBytes.addAndGet(chunk.size)
+            return true
+        }
+
+        private fun signalClientEof() {
+            eofPending = true
+            clientQueue.offer(EOF_SENTINEL)
+        }
+
         fun canBeReplacedByNewSyn(seqNum: Long): Boolean = synchronized(stateLock) {
             seqNum != initialClientSynSeq && (closed || finFromClientReceived || serverFinSent)
         }
 
         private fun advertisedReceiveWindow(): Int {
-            // Queue is unbounded in memory; advertise generous receive window (65535 * 128 when scaled).
-            return if (windowScalingActive) (MAX_IN_FLIGHT_BYTES ushr SERVER_WS_SHIFT).coerceIn(1, 65535) else 65535
+            val freeBytes = (MAX_IN_FLIGHT_BYTES - clientQueuedBytes.get()).coerceAtLeast(0)
+            return if (windowScalingActive) {
+                (freeBytes ushr SERVER_WS_SHIFT).coerceIn(0, 65535)
+            } else {
+                freeBytes.coerceIn(0, 65535)
+            }
+        }
+
+        private fun maybeSendWindowUpdateAck() {
+            if (!zeroWindowAdvertised) return
+            val freeBytes = MAX_IN_FLIGHT_BYTES - clientQueuedBytes.get()
+            if (freeBytes < MAX_TCP_SEGMENT * 8) return
+            val seqSnap: Long
+            val ackSnap: Long
+            val win: Int
+            synchronized(stateLock) {
+                if (closed || !zeroWindowAdvertised) return
+                win = advertisedReceiveWindow()
+                if (win <= 0) return
+                zeroWindowAdvertised = false
+                seqSnap = serverNextSeq
+                ackSnap = clientNextSeq
+            }
+            val ackPkt = PacketChecksum.buildIpv4TcpPacket(
+                srcIp = key.dstIp,
+                srcPort = key.dstPort,
+                dstIp = key.srcIp,
+                dstPort = key.srcPort,
+                seqNum = seqSnap,
+                ackNum = ackSnap,
+                tcpFlags = PacketChecksum.TCP_ACK,
+                windowSize = win
+            )
+            writeTunPacket(ackPkt)
         }
 
         private val queueInput = object : InputStream() {
@@ -548,7 +631,7 @@ class TunPacketEngine(
                         }
                         return copyLen
                     }
-                    if (closed && clientQueue.isEmpty()) {
+                    if ((closed || eofPending) && clientQueue.isEmpty()) {
                         eof = true
                         return -1
                     }
@@ -558,7 +641,7 @@ class TunPacketEngine(
                         eof = true
                         return -1
                     } ?: run {
-                        if (closed) {
+                        if (closed || eofPending) {
                             eof = true
                             return -1
                         }
@@ -569,6 +652,8 @@ class TunPacketEngine(
                         eof = true
                         return -1
                     }
+                    clientQueuedBytes.addAndGet(-next.size)
+                    maybeSendWindowUpdateAck()
                     curBuf = next
                     curPos = 0
                 }
@@ -621,7 +706,7 @@ class TunPacketEngine(
                 fakeIpPool.acquire(key.dstIp)
             }
 
-            relayJob = scope.launch {
+            relayJob = tcpScope.launch {
                 var ok = false
                 try {
                     ok = ProxyConnectionDispatcher.relayConnection(
@@ -640,12 +725,12 @@ class TunPacketEngine(
                         sendFinOnce()
                     }
                     closed = true
-                    clientQueue.offer(EOF_SENTINEL)
+                    signalClientEof()
                     tcpSessions.remove(key, this@TunTcpSession)
                     releaseFakeIpOnce()
                 }
             }
-            if (!scope.isActive) {
+            if (!tcpScope.isActive) {
                 releaseFakeIpOnce()
             }
         }
@@ -771,23 +856,29 @@ class TunPacketEngine(
                 if (payloadLen > 0) {
                     val diff = seqDiff(seqNum, clientNextSeq)
                     if (diff == 0) {
-                        clientQueue.offer(pkt.copyOfRange(payloadOffset, payloadOffset + payloadLen))
-                        clientNextSeq = (clientNextSeq + payloadLen) and 0xFFFFFFFFL
-                        while (oooSegments.isNotEmpty()) {
-                            val buffered = oooSegments.remove(clientNextSeq) ?: break
-                            clientQueue.offer(buffered)
-                            clientNextSeq = (clientNextSeq + buffered.size) and 0xFFFFFFFFL
+                        val chunk = pkt.copyOfRange(payloadOffset, payloadOffset + payloadLen)
+                        if (enqueueClientDataLocked(chunk)) {
+                            clientNextSeq = (clientNextSeq + payloadLen) and 0xFFFFFFFFL
+                            while (oooSegments.isNotEmpty()) {
+                                val buffered = oooSegments[clientNextSeq] ?: break
+                                if (!enqueueClientDataLocked(buffered)) break
+                                oooSegments.remove(clientNextSeq)
+                                clientNextSeq = (clientNextSeq + buffered.size) and 0xFFFFFFFFL
+                            }
                         }
                         sendAck = true
                     } else if (diff < 0 && diff + payloadLen > 0) {
                         val skip = -diff
                         val sliceStart = payloadOffset + skip
-                        clientQueue.offer(pkt.copyOfRange(sliceStart, payloadOffset + payloadLen))
-                        clientNextSeq = (clientNextSeq + (payloadLen - skip)) and 0xFFFFFFFFL
-                        while (oooSegments.isNotEmpty()) {
-                            val buffered = oooSegments.remove(clientNextSeq) ?: break
-                            clientQueue.offer(buffered)
-                            clientNextSeq = (clientNextSeq + buffered.size) and 0xFFFFFFFFL
+                        val chunk = pkt.copyOfRange(sliceStart, payloadOffset + payloadLen)
+                        if (enqueueClientDataLocked(chunk)) {
+                            clientNextSeq = (clientNextSeq + (payloadLen - skip)) and 0xFFFFFFFFL
+                            while (oooSegments.isNotEmpty()) {
+                                val buffered = oooSegments[clientNextSeq] ?: break
+                                if (!enqueueClientDataLocked(buffered)) break
+                                oooSegments.remove(clientNextSeq)
+                                clientNextSeq = (clientNextSeq + buffered.size) and 0xFFFFFFFFL
+                            }
                         }
                         sendAck = true
                     } else if (diff > 0) {
@@ -805,7 +896,7 @@ class TunPacketEngine(
                     if (seqDiff(finSeq, clientNextSeq) == 0) {
                         clientNextSeq = (clientNextSeq + 1L) and 0xFFFFFFFFL
                         finFromClientReceived = true
-                        clientQueue.offer(EOF_SENTINEL)
+                        signalClientEof()
                         sendAck = true
                     }
                 }
@@ -817,6 +908,10 @@ class TunPacketEngine(
             fastRetransmitPkt?.let { writeTunPacket(it) }
 
             if (sendAck) {
+                val ackWin = advertisedReceiveWindow()
+                if (ackWin == 0) {
+                    zeroWindowAdvertised = true
+                }
                 val ackPkt = PacketChecksum.buildIpv4TcpPacket(
                     srcIp = key.dstIp,
                     srcPort = key.dstPort,
@@ -825,7 +920,7 @@ class TunPacketEngine(
                     seqNum = ackSeqSnapshot,
                     ackNum = ackClientSeqSnapshot,
                     tcpFlags = PacketChecksum.TCP_ACK,
-                    windowSize = advertisedReceiveWindow()
+                    windowSize = ackWin
                 )
                 writeTunPacket(ackPkt)
             }
@@ -974,7 +1069,7 @@ class TunPacketEngine(
                 oooSegments.clear()
                 stateLock.notifyAll()
             }
-            clientQueue.offer(EOF_SENTINEL)
+            signalClientEof()
             relayJob?.cancel()
             tcpSessions.remove(key, this)
             releaseFakeIpOnce()

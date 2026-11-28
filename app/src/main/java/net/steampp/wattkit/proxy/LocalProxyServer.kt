@@ -67,7 +67,7 @@ class LocalProxyServer(
         scope.cancel()
     }
 
-    private suspend fun handleClient(client: Socket) = withContext(Dispatchers.IO) {
+    private suspend fun handleClient(client: Socket) {
         try {
             client.soTimeout = 15000
             client.tcpNoDelay = true
@@ -77,7 +77,7 @@ class LocalProxyServer(
             val firstByte = input.read()
             if (firstByte < 0) {
                 client.close()
-                return@withContext
+                return
             }
 
             if (firstByte == 5) {
@@ -217,6 +217,12 @@ class LocalProxyServer(
         } else {
             host = authority.trim('[', ']')
             targetPort = 443
+        }
+        if (host.isBlank() || targetPort !in 1..65535) {
+            output.write("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n".toByteArray())
+            output.flush()
+            client.close()
+            return
         }
 
         output.write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray())

@@ -60,7 +60,7 @@ fun HomeScreen(
     val totalHits by TrafficTelemetry.totalHits.collectAsStateWithLifecycle()
     val activeConns by TrafficTelemetry.activeConnectionCount.collectAsStateWithLifecycle()
     val recentConnections by TrafficTelemetry.recentConnections.collectAsStateWithLifecycle()
-    val enabledRuleCount by remember { derivedStateOf { RuleManager.getEnabledCount() } }
+    val enabledRuleCount by remember { derivedStateOf { RuleManager.allRules.count { it.isEnabled } } }
     val totalRuleCount by remember { derivedStateOf { RuleManager.allRules.size } }
     val appScopeLabel = remember(appSplitMode, selectedAppPackages.size) {
         when (appSplitMode) {

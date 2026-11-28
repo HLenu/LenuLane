@@ -120,6 +120,8 @@ object DoHResolver {
     )
 
     private const val LOCK_STRIPES = 64
+    private const val MAX_CACHE_ENTRIES = 1024
+    private const val MAX_IP_SCORES = 2048
 
     private val cache = ConcurrentHashMap<String, CachedEntry>()
     private val domainLocks = Array(LOCK_STRIPES) { Any() }
@@ -354,13 +356,12 @@ object DoHResolver {
         if (clean.isEmpty() || ip.isBlank()) return
         val k = scoreKey(clean, ip)
         val clamped = rttMs.coerceIn(1L, 10_000L)
-        val prev = ipScores[k]
-        val updated = if (prev == null || prev >= 50_000L) {
-            clamped
-        } else {
-            ((prev * 7L) + (clamped * 3L)) / 10L
+        if (ipScores.size >= MAX_IP_SCORES && !ipScores.containsKey(k)) {
+            trimIpScores()
         }
-        ipScores[k] = updated
+        ipScores.compute(k) { _, prev ->
+            if (prev == null || prev >= 50_000L) clamped else ((prev * 7L) + (clamped * 3L)) / 10L
+        }
         val domainLock = lockForDomain(clean)
         synchronized(domainLock) {
             val cached = cache[clean] ?: return
@@ -376,13 +377,27 @@ object DoHResolver {
     fun markIpFailed(hostname: String, failedIp: String) {
         val clean = hostname.lowercase().trim().trimEnd('.')
         if (clean.isEmpty() || failedIp.isBlank()) return
-        ipScores[scoreKey(clean, failedIp)] = 60_000L
+        val k = scoreKey(clean, failedIp)
+        if (ipScores.size >= MAX_IP_SCORES && !ipScores.containsKey(k)) {
+            trimIpScores()
+        }
+        ipScores[k] = 60_000L
         val domainLock = lockForDomain(clean)
         synchronized(domainLock) {
             val cached = cache[clean] ?: return
             if (cached.ips.size <= 1) return
             val reordered = cached.ips.filter { it != failedIp } + failedIp
             cache[clean] = cached.copy(ips = reordered)
+        }
+    }
+
+    private fun trimIpScores() {
+        val it = ipScores.keys.iterator()
+        var removed = 0
+        while (it.hasNext() && removed < MAX_IP_SCORES / 4) {
+            it.next()
+            it.remove()
+            removed++
         }
     }
 
@@ -399,12 +414,19 @@ object DoHResolver {
     }
 
     private fun cacheResult(host: String, ips: List<String>, source: String, ttlSeconds: Int) {
+        val now = System.currentTimeMillis()
+        if (cache.size >= MAX_CACHE_ENTRIES && !cache.containsKey(host)) {
+            cache.entries.removeIf { now >= it.value.expiresAtMs }
+            if (cache.size >= MAX_CACHE_ENTRIES) {
+                cache.entries.minByOrNull { it.value.expiresAtMs }?.key?.let { cache.remove(it) }
+            }
+        }
         val ttlMs = ttlSeconds.coerceIn(30, 600) * 1000L
         cache[host] = CachedEntry(
             ips = ips,
             source = source,
             ttlSeconds = ttlSeconds,
-            expiresAtMs = System.currentTimeMillis() + ttlMs
+            expiresAtMs = now + ttlMs
         )
     }
 

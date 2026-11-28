@@ -29,8 +29,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import net.steampp.wattkit.authenticator.AccountStorage
 import net.steampp.wattkit.authenticator.SteamAccount
 import net.steampp.wattkit.authenticator.SteamTotp
@@ -43,25 +45,33 @@ fun AuthenticatorScreen() {
     val coroutineScope = rememberCoroutineScope()
     val storage = remember { AccountStorage.get(context) }
 
-    // Clean up legacy hardcoded dummy account left by earlier versions without user consent
-    var accounts by remember {
-        val loaded = storage.getAccounts()
-        val hasLegacyFake = loaded.any {
-            it.id == "demo_account" && it.sharedSecret == "gU1+wY9vGf5k5a1l2x3y4z5w6e7="
+    var accounts by remember { mutableStateOf<List<SteamAccount>>(emptyList()) }
+    var hasDecryptError by remember { mutableStateOf(false) }
+
+    // Load encrypted Keystore vault off the main thread and clean up legacy dummy account if present
+    LaunchedEffect(storage) {
+        val (loaded, decryptFailed) = withContext(Dispatchers.IO) {
+            val initial = storage.getAccounts()
+            val hasLegacyFake = initial.any {
+                it.id == "demo_account" && it.sharedSecret == "gU1+wY9vGf5k5a1l2x3y4z5w6e7="
+            }
+            val finalList = if (hasLegacyFake && storage.removeAccount("demo_account")) {
+                storage.getAccounts()
+            } else {
+                initial
+            }
+            finalList to storage.hasDecryptionError()
         }
-        if (hasLegacyFake && storage.removeAccount("demo_account")) {
-            mutableStateOf(storage.getAccounts())
-        } else {
-            mutableStateOf(loaded)
-        }
+        accounts = loaded
+        hasDecryptError = decryptFailed
     }
-    var hasDecryptError by remember { mutableStateOf(storage.hasDecryptionError()) }
     var selectedIndex by remember { mutableIntStateOf(0) }
     var showManualAddDialog by remember { mutableStateOf(false) }
     var showMaFileDialog by remember { mutableStateOf(false) }
     var exportedBackupJson by remember { mutableStateOf<String?>(null) }
 
     var remainingSeconds by remember { mutableIntStateOf(SteamTotp.getRemainingSeconds()) }
+    var timeSlice by remember { mutableLongStateOf(SteamTotp.currentSyncedTimeSeconds() / 30L) }
     var progress by remember { mutableFloatStateOf(SteamTotp.getProgress()) }
     var timeSyncedFresh by remember { mutableStateOf(false) }
     var hasCalibratedCache by remember { mutableStateOf(SteamTotp.hasClockCalibration()) }
@@ -72,11 +82,18 @@ fun AuthenticatorScreen() {
         val synced = SteamTotp.syncServerTime()
         timeSyncedFresh = synced
         hasCalibratedCache = SteamTotp.hasClockCalibration()
+        timeSlice = SteamTotp.currentSyncedTimeSeconds() / 30L
+        remainingSeconds = SteamTotp.getRemainingSeconds()
+        progress = SteamTotp.getProgress()
     }
 
-    // 1-second ticker for TOTP countdown & regeneration
+    // 1-second ticker for TOTP countdown; code itself recomputes only when 30s timeSlice changes
     LaunchedEffect(Unit) {
         while (true) {
+            val nowSlice = SteamTotp.currentSyncedTimeSeconds() / 30L
+            if (nowSlice != timeSlice) {
+                timeSlice = nowSlice
+            }
             remainingSeconds = SteamTotp.getRemainingSeconds()
             progress = SteamTotp.getProgress()
             delay(1000)
@@ -84,7 +101,7 @@ fun AuthenticatorScreen() {
     }
 
     val activeAccount = accounts.getOrNull(selectedIndex) ?: accounts.firstOrNull()
-    val currentCode = remember(activeAccount, remainingSeconds) {
+    val currentCode = remember(activeAccount, timeSlice) {
         if (activeAccount != null && activeAccount.sharedSecret.isNotBlank()) {
             SteamTotp.generateSteamGuardCode(activeAccount.sharedSecret)
         } else {
@@ -107,6 +124,11 @@ fun AuthenticatorScreen() {
             val success = SteamTotp.syncServerTime()
             timeSyncedFresh = success
             hasCalibratedCache = SteamTotp.hasClockCalibration()
+            if (success) {
+                timeSlice = SteamTotp.currentSyncedTimeSeconds() / 30L
+                remainingSeconds = SteamTotp.getRemainingSeconds()
+                progress = SteamTotp.getProgress()
+            }
             isSyncingTime = false
             Toast.makeText(
                 context,

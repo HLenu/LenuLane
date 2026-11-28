@@ -621,22 +621,42 @@ object ProxyConnectionDispatcher {
         rxCounter: AtomicLong? = null
     ) {
         val buffer = ByteArray(16384)
+        var pendingBytes = 0L
+        var lastFlushMs = System.currentTimeMillis()
+
+        fun flushTelemetry() {
+            if (pendingBytes <= 0L) return
+            val delta = pendingBytes
+            pendingBytes = 0L
+            if (isRx) {
+                LocalProxyServer.totalRxBytes.addAndGet(delta)
+                if (entryId > 0L) TrafficTelemetry.onConnectionBytes(entryId, ruleId, delta, 0L)
+            } else {
+                LocalProxyServer.totalTxBytes.addAndGet(delta)
+                if (entryId > 0L) TrafficTelemetry.onConnectionBytes(entryId, ruleId, 0L, delta)
+            }
+        }
+
         try {
             var n: Int
             while (input.read(buffer).also { n = it } != -1) {
                 if (n == 0) continue
                 output.write(buffer, 0, n)
                 output.flush()
+                val delta = n.toLong()
                 if (isRx) {
-                    rxCounter?.addAndGet(n.toLong())
-                    LocalProxyServer.totalRxBytes.addAndGet(n.toLong())
-                    if (entryId > 0L) TrafficTelemetry.onConnectionBytes(entryId, ruleId, n.toLong(), 0L)
-                } else {
-                    LocalProxyServer.totalTxBytes.addAndGet(n.toLong())
-                    if (entryId > 0L) TrafficTelemetry.onConnectionBytes(entryId, ruleId, 0L, n.toLong())
+                    rxCounter?.addAndGet(delta)
+                }
+                pendingBytes += delta
+                val now = System.currentTimeMillis()
+                if (now - lastFlushMs >= 250L) {
+                    lastFlushMs = now
+                    flushTelemetry()
                 }
             }
         } catch (_: Exception) {
+        } finally {
+            flushTelemetry()
         }
     }
 

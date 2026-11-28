@@ -422,8 +422,33 @@ object RuleManager {
         )
     )
 
+    private data class IndexedRule(val priority: Int, val rule: AccelerationRule)
+
     val allRules = androidx.compose.runtime.mutableStateListOf<AccelerationRule>().apply {
         addAll(defaultRules)
+    }
+
+    // Immutable, lock-free domain suffix index rebuilt only on rule mutations.
+    @Volatile
+    private var domainSuffixIndex: Map<String, IndexedRule> = buildDomainIndex(defaultRules)
+
+    private fun buildDomainIndex(rules: List<AccelerationRule>): Map<String, IndexedRule> {
+        val map = HashMap<String, IndexedRule>(128)
+        for (i in rules.indices) {
+            val rule = rules[i]
+            if (!rule.isEnabled) continue
+            for (pattern in rule.domains) {
+                val norm = pattern.lowercase().trim().trimEnd('.').removePrefix("*.")
+                if (norm.isNotEmpty() && !map.containsKey(norm)) {
+                    map[norm] = IndexedRule(i, rule)
+                }
+            }
+        }
+        return map
+    }
+
+    private fun rebuildDomainIndexLocked() {
+        domainSuffixIndex = buildDomainIndex(allRules)
     }
 
     /**
@@ -455,6 +480,7 @@ object RuleManager {
                 }
                 allRules[i] = r.copy(isEnabled = enabled, strategy = resolvedStrat)
             }
+            rebuildDomainIndexLocked()
         }
 
         _routingMode.value = RoutingMode.fromName(sp.getString(KEY_ROUTING_MODE, null))
@@ -509,6 +535,7 @@ object RuleManager {
         )
         synchronized(lock) {
             allRules.add(0, customRule)
+            rebuildDomainIndexLocked()
         }
         persistCustomRules()
         return true
@@ -517,6 +544,7 @@ object RuleManager {
     fun removeCustomRule(id: String) {
         synchronized(lock) {
             allRules.removeAll { it.id == id && it.isCustom }
+            rebuildDomainIndexLocked()
         }
         persistCustomRules()
         persistDisabledIds()
@@ -527,6 +555,7 @@ object RuleManager {
             val idx = allRules.indexOfFirst { it.id == id }
             if (idx != -1) {
                 allRules[idx] = allRules[idx].copy(isEnabled = enabled)
+                rebuildDomainIndexLocked()
             }
         }
         persistDisabledIds()
@@ -543,6 +572,7 @@ object RuleManager {
                     strategy
                 }
                 allRules[idx] = rule.copy(strategy = safeStrategy)
+                rebuildDomainIndexLocked()
             }
         }
         persistStrategies()
@@ -615,45 +645,43 @@ object RuleManager {
     fun findMatchingRule(requestedHost: String): AccelerationRule? {
         val hostLower = requestedHost.lowercase().trim().trimEnd('.')
         if (hostLower.isEmpty()) return null
-        val rules = snapshotRules()
-        for (rule in rules) {
-            if (!rule.isEnabled) continue
-            for (pattern in rule.domains) {
-                if (matchesDomain(hostLower, pattern)) {
-                    return rule
-                }
+        val index = domainSuffixIndex
+        var best: IndexedRule? = null
+        var start = 0
+        while (true) {
+            val suffix = if (start == 0) hostLower else hostLower.substring(start)
+            val hit = index[suffix]
+            if (hit != null && (best == null || hit.priority < best.priority)) {
+                best = hit
             }
+            val dot = hostLower.indexOf('.', start)
+            if (dot < 0 || dot + 1 >= hostLower.length) break
+            start = dot + 1
         }
-        return null
-    }
-
-    private fun matchesDomain(host: String, pattern: String): Boolean {
-        val pat = pattern.lowercase().trimEnd('.')
-        if (pat.startsWith("*.")) {
-            val root = pat.substring(2)
-            return host == root || host.endsWith(".$root")
-        }
-        return host == pat || host.endsWith(".$pat")
+        return best?.rule
     }
 
     private fun persistDisabledIds() {
+        val sp = prefs ?: return
         val disabledIds = synchronized(lock) {
             allRules.filter { !it.isEnabled }.map { it.id }.toSet()
         }
-        prefs?.edit()?.putStringSet(KEY_DISABLED, disabledIds)?.apply()
+        sp.edit().putStringSet(KEY_DISABLED, disabledIds).apply()
     }
 
     private fun persistStrategies() {
+        val sp = prefs ?: return
         val json = JSONObject()
         synchronized(lock) {
             for (rule in allRules) {
                 json.put(rule.id, rule.strategy.name)
             }
         }
-        prefs?.edit()?.putString(KEY_STRATEGIES, json.toString())?.apply()
+        sp.edit().putString(KEY_STRATEGIES, json.toString()).apply()
     }
 
     private fun persistCustomRules() {
+        val sp = prefs ?: return
         val arr = JSONArray()
         synchronized(lock) {
             for (rule in allRules) {
@@ -670,7 +698,7 @@ object RuleManager {
                 arr.put(obj)
             }
         }
-        prefs?.edit()?.putString(KEY_CUSTOM_RULES_JSON, arr.toString())?.apply()
+        sp.edit().putString(KEY_CUSTOM_RULES_JSON, arr.toString()).apply()
     }
 
     private fun parseCustomRules(raw: String?): List<AccelerationRule> {
