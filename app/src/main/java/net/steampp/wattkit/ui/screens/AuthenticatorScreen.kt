@@ -23,6 +23,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -31,6 +33,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -39,6 +44,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import net.steampp.wattkit.authenticator.AccountStorage
+import net.steampp.wattkit.authenticator.PortableBackupCrypto
 import net.steampp.wattkit.authenticator.SteamAccount
 import net.steampp.wattkit.authenticator.SteamTotp
 import net.steampp.wattkit.ui.cupertino.*
@@ -85,6 +91,13 @@ fun AuthenticatorScreen() {
     var showManualAddDialog by remember { mutableStateOf(false) }
     var showMaFileDialog by remember { mutableStateOf(false) }
     var pendingDeleteAccount by remember { mutableStateOf<SteamAccount?>(null) }
+    var showExportPasswordDialog by remember { mutableStateOf(false) }
+    var showImportPasswordDialog by remember { mutableStateOf(false) }
+    var exportPassphrase by remember { mutableStateOf("") }
+    var confirmExportPassphrase by remember { mutableStateOf("") }
+    var importPassphrase by remember { mutableStateOf("") }
+    var pendingExportBytes by remember { mutableStateOf<ByteArray?>(null) }
+    var pendingImportBytes by remember { mutableStateOf<ByteArray?>(null) }
 
     var remainingSeconds by remember { mutableIntStateOf(SteamTotp.getRemainingSeconds()) }
     var timeSlice by remember { mutableLongStateOf(SteamTotp.currentSyncedTimeSeconds() / 30L) }
@@ -92,6 +105,66 @@ fun AuthenticatorScreen() {
     var timeSyncedFresh by remember { mutableStateOf(false) }
     var hasCalibratedCache by remember { mutableStateOf(SteamTotp.hasClockCalibration()) }
     var isSyncingTime by remember { mutableStateOf(false) }
+
+    val exportDocumentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/octet-stream")
+    ) { uri ->
+        val bytes = pendingExportBytes
+        pendingExportBytes = null
+        if (uri != null && bytes != null) {
+            coroutineScope.launch {
+                val saved = withContext(Dispatchers.IO) {
+                    val output = context.contentResolver.openOutputStream(uri, "w")
+                    if (output == null) false else {
+                        output.use { it.write(bytes); it.flush() }
+                        true
+                    }
+                }
+                bytes.fill(0)
+                Toast.makeText(
+                    context,
+                    if (saved) "加密备份已保存" else "无法写入备份文件",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        } else {
+            bytes?.fill(0)
+        }
+    }
+
+    val importDocumentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            coroutineScope.launch {
+                val bytes = withContext(Dispatchers.IO) {
+                    context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                }
+                if (bytes == null) {
+                    Toast.makeText(context, "无法读取所选文件", Toast.LENGTH_LONG).show()
+                } else if (PortableBackupCrypto.isBackupFile(bytes)) {
+                    pendingImportBytes = bytes
+                    showImportPasswordDialog = true
+                } else {
+                    val rawText = String(bytes, Charsets.UTF_8)
+                    bytes.fill(0)
+                    val imported = withContext(Dispatchers.IO) {
+                        storage.importFlexibleText(rawText)
+                    }
+                    hasDecryptError = storage.hasDecryptionError()
+                    if (imported > 0) {
+                        accounts = withContext(Dispatchers.IO) { storage.getAccounts() }
+                        selectedIndex = (accounts.size - 1).coerceAtLeast(0)
+                        Toast.makeText(context, "已从文件导入 $imported 个令牌账号", Toast.LENGTH_SHORT).show()
+                    } else if (hasDecryptError) {
+                        Toast.makeText(context, "本地加密库异常，已拒绝导入以保护原数据", Toast.LENGTH_LONG).show()
+                    } else {
+                        Toast.makeText(context, "文件格式不受支持或没有有效账号", Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+        }
+    }
 
     // Decoupled Valve clock sync: works cleanly regardless of VPN toggle state
     LaunchedEffect(Unit) {
