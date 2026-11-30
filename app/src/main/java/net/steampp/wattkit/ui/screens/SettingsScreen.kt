@@ -472,14 +472,14 @@ fun SettingsScreen() {
                     subtitle = "固定后直接打开加速控制",
                     icon = Icons.Default.Bolt,
                     iconBackgroundColor = CupertinoColors.brandPrimary,
-                    onClick = { requestPinnedShortcut(context, "acceleration", "加速", "打开 LenuLane 加速控制", 1) }
+                    onClick = { requestPinnedShortcut("acceleration", "加速", "打开 LenuLane 加速控制", 1) }
                 )
                 CupertinoCell(
                     title = "创建令牌桌面快捷方式",
                     subtitle = "固定后直接打开 Steam Guard",
                     icon = Icons.Default.Shield,
                     iconBackgroundColor = CupertinoColors.systemOrange,
-                    onClick = { requestPinnedShortcut(context, "authenticator", "令牌", "打开 Steam Guard 令牌", 2) }
+                    onClick = { requestPinnedShortcut("authenticator", "令牌", "打开 Steam Guard 令牌", 2) }
                 )
                 CupertinoCell(
                     title = "创建诊断桌面快捷方式",
@@ -487,7 +487,7 @@ fun SettingsScreen() {
                     icon = Icons.Default.Search,
                     iconBackgroundColor = CupertinoColors.systemTeal,
                     showDivider = false,
-                    onClick = { requestPinnedShortcut(context, "diagnostics", "诊断", "打开网络诊断工具", 3) }
+                    onClick = { requestPinnedShortcut("diagnostics", "诊断", "打开网络诊断工具", 3) }
                 )
             }
             Spacer(modifier = Modifier.height(16.dp))
