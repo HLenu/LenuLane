@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/HLenu/LenuLane/releases/latest"><b>下载最新正式版 (v1.4.1)</b></a>
+  <a href="https://github.com/HLenu/LenuLane/releases/latest"><b>下载最新正式版 (v1.4.2)</b></a>
   &nbsp;·&nbsp;
   <a href="https://github.com/HLenu/LenuLane/releases">全部版本</a>
   &nbsp;·&nbsp;
@@ -61,11 +61,11 @@
 | 项目 | 说明 |
 | :--- | :--- |
 | 产品名称 | **LenuLane**（原名 WattKit，保持包名 `net.steampp.wattkit` 兼容覆盖升级） |
-| 最新版本 | **v1.4.1** (`versionCode = 7`) |
+| 最新版本 | **v1.4.2** (`versionCode = 8`) |
 | 系统要求 | Android 7.0+（`minSdk 24`，`compileSdk / targetSdk 34`） |
-| 安装包体积 | `1.40 MB`（`1,471,152` 字节，R8 + 资源压缩，零 `.so` 原生库与相机权限） |
+| 安装包体积 | `1.40 MB`（`1,470,712` 字节，R8 + 资源压缩，零 `.so` 原生库与相机权限） |
 | 视觉设计 | 雾蓝 `#53699A` · 浅蓝 `#8AA8DC` · 冷雾背景 `#E9EDF7` · 悬浮液态玻璃底栏 |
-| 自动化测试 | 35 个纯 JVM JUnit 4 单元测试（SNI、TLS 分片、Happy Eyeballs、Fake-IP LRU、规则索引、DNS 缓存、TCP 校验与 WSOPT、TOTP） |
+| 自动化测试 | 37 个纯 JVM JUnit 4 单元测试（SNI、TLS 分片、Happy Eyeballs、TCP 初始包超时、DoH 并发排序、Fake-IP LRU、规则索引、DNS 缓存、TCP 校验与 WSOPT、TOTP） |
 
 ---
 
@@ -92,6 +92,7 @@ export WATTKIT_KEY_PASSWORD=******
 
 ## 版本历史
 
+- **[v1.4.2](https://github.com/HLenu/LenuLane/releases/tag/v1.4.2)**：修复 `v1.4.1` 开启 R8 Full Mode 后移除 `AndroidCompositionLocals_androidKt.getLocalLifecycleOwner()` 导致 `lifecycle-runtime-compose` 反射失败引发的实机启动闪退；修复 `ProxyConnectionDispatcher` 在首包读取期间遇到 TUN 空闲连接 `SocketTimeoutException` 未捕获导致进程崩溃的问题；修复 `DoHResolver.mergeAndRankCandidates` 并发分数更新时触发 `TimSort` 比较契约异常的问题，并补充回归单元测试。
 - **[v1.4.1](https://github.com/HLenu/LenuLane/releases/tag/v1.4.1)**：正式启用 R8 代码混淆与资源压缩，APK 体积从 `10.45 MB` 骤降至 `1.40 MB`（`-86.6%`）；新增 Happy Eyeballs 并发交错建连与阻塞 Socket 立即取消、活跃会话保护的 Bounded LRU `FakeIpPool`（完整 `/15` 131,057 槽位）与无锁域名后缀规则索引；拆分 TUN 引擎四路独立协程调度器并实现接收窗口背压与 RFC 793 零窗口探测；加固 `AccountStorage` Keystore 解密保护与 UI 异常告警、DoH 分段锁与缓存上限、UDP DNS 来源与 txId 校验、Compose `collectAsStateWithLifecycle` 与共享 `OkHttpClient`。
 - **[v1.4.0](https://github.com/HLenu/LenuLane/releases/tag/v1.4.0)**：清理未使用的 ML Kit / CameraX 依赖与相机权限，APK 瘦身 `52.3%`；TUN 引擎支持 RFC 7323 512KB 滑窗、独立后台 RTO 重传与僵尸回收；新增 512 项 SmartDNS 缓存、360 DoH 与一键测速优选、自适应双模式 TLS 分片、IP EWMA 延迟排序与扩展污染过滤；新增分应用分流、自定义规则、`otpauth://` 导入与交易确认 Hash、以及加速 Hosts 生成导出。
 - **[v1.2.2](https://github.com/HLenu/LenuLane/releases/tag/v1.2.2)**：品牌焕新为 **LenuLane**，实装双 L 图标及雾蓝 `#53699A` / 浅蓝 `#8AA8DC` / `#E9EDF7` 色彩体系，首页新增双路径分流指示条。

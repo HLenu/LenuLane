@@ -436,7 +436,7 @@ object DoHResolver {
                     .url(provider.endpointUrl)
                     .post(wireQuery.toRequestBody(DNS_MESSAGE_MEDIA_TYPE))
                     .header("Accept", "application/dns-message")
-                    .header("User-Agent", "LenuLane/1.4.1")
+                    .header("User-Agent", "LenuLane/1.4.2")
                     .build()
                 dohHttpClient.newCall(req).execute().use { resp ->
                     if (!resp.isSuccessful) return null
@@ -459,7 +459,7 @@ object DoHResolver {
                     .url(url)
                     .get()
                     .header("Accept", "application/dns-json")
-                    .header("User-Agent", "LenuLane/1.4.1")
+                    .header("User-Agent", "LenuLane/1.4.2")
                     .build()
                 dohHttpClient.newCall(req).execute().use { resp ->
                     if (!resp.isSuccessful) return null

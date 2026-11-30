@@ -348,7 +348,7 @@ fun SettingsScreen() {
         // Section 4: Architecture Specs
         item {
             CupertinoSection(
-                title = "LENULANE 双路径架构 (v1.4.1)",
+                title = "LENULANE 双路径架构 (v1.4.2)",
                 footer = "纯 Kotlin 进程内包引擎，支持 RFC 7323 512KB TCP 滑窗、主动 RTO 重传及分应用分流，无原生 SO 崩溃风险。"
             ) {
                 CupertinoCell(
@@ -445,7 +445,7 @@ fun SettingsScreen() {
                     iconBackgroundColor = CupertinoColors.systemGray2,
                     trailingContent = {
                         Text(
-                            text = "v1.4.1 (2026.11)",
+                            text = "v1.4.2 (2026.11)",
                             fontSize = 13.sp,
                             color = CupertinoColors.secondaryLabel
                         )

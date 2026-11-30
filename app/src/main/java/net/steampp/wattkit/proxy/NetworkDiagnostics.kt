@@ -234,7 +234,7 @@ object NetworkDiagnostics {
 
             val reqBuilder = Request.Builder()
                 .url(url)
-                .header("User-Agent", "LenuLane/1.4.1")
+                .header("User-Agent", "LenuLane/1.4.2")
                 .header("Connection", "close")
             if (postBody != null) {
                 reqBuilder.post(postBody)
@@ -397,7 +397,7 @@ object NetworkDiagnostics {
         }
 
         val sb = StringBuilder()
-        sb.append("# LenuLane v1.4.1 Accelerated Hosts (DoH: ")
+        sb.append("# LenuLane v1.4.2 Accelerated Hosts (DoH: ")
             .append(DoHResolver.activeProvider.displayName)
             .append(")\n")
         var resolvedCount = 0
