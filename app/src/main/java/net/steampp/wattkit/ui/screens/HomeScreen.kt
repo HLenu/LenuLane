@@ -17,6 +17,7 @@ import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Alignment
@@ -27,15 +28,20 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import android.widget.Toast
 import kotlinx.coroutines.delay
 import net.steampp.wattkit.R
 import net.steampp.wattkit.proxy.AppSplitMode
+import net.steampp.wattkit.proxy.DnsPollutionAlert
+import net.steampp.wattkit.proxy.DnsPollutionRadar
 import net.steampp.wattkit.proxy.RoutingMode
+import net.steampp.wattkit.proxy.RuleCategory
 import net.steampp.wattkit.proxy.RuleManager
 import net.steampp.wattkit.proxy.TrafficTelemetry
 import net.steampp.wattkit.ui.cupertino.CupertinoColors
@@ -47,6 +53,8 @@ fun HomeScreen(
     onToggleVpn: () -> Unit,
     onNavigateToTab: (Int) -> Unit
 ) {
+    val context = LocalContext.current
+    val dnsPollutionAlerts by DnsPollutionRadar.alerts.collectAsStateWithLifecycle()
     val liveDownloadSpeed by WattVpnService.rxSpeed.collectAsStateWithLifecycle()
     val liveUploadSpeed by WattVpnService.txSpeed.collectAsStateWithLifecycle()
     val vpnStartTime by WattVpnService.startTime.collectAsStateWithLifecycle()
@@ -67,6 +75,28 @@ fun HomeScreen(
             AppSplitMode.ALL_APPS -> "全部应用"
             AppSplitMode.ONLY_SELECTED -> "白名单 ${selectedAppPackages.size} 应用"
             AppSplitMode.BYPASS_SELECTED -> "绕过 ${selectedAppPackages.size} 应用"
+        }
+    }
+
+    fun addDnsSuggestionRule(alert: DnsPollutionAlert) {
+        val existing = RuleManager.snapshotRules().firstOrNull { rule ->
+            rule.isCustom && rule.domains.any { it.equals(alert.host, ignoreCase = true) }
+        }
+        val saved = if (existing != null) {
+            RuleManager.setRuleEnabled(existing.id, true)
+            true
+        } else {
+            RuleManager.addCustomRule(
+                name = "雷达 · ${alert.host}",
+                domainInput = alert.host,
+                category = RuleCategory.TOOLS
+            )
+        }
+        if (saved) {
+            DnsPollutionRadar.markRuleAdded(alert.host)
+            Toast.makeText(context, "已添加 ${alert.host} 加速规则", Toast.LENGTH_SHORT).show()
+        } else {
+            Toast.makeText(context, "规则创建失败，请检查域名", Toast.LENGTH_LONG).show()
         }
     }
 
@@ -352,6 +382,93 @@ fun HomeScreen(
             }
 
             Spacer(modifier = Modifier.height(20.dp))
+        }
+
+        // Passive DNS pollution radar suggestions
+        if (dnsPollutionAlerts.isNotEmpty()) {
+            item {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    dnsPollutionAlerts.forEach { alert ->
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = CupertinoColors.secondarySystemGroupedBackground,
+                            border = BorderStroke(0.5.dp, CupertinoColors.cardBorder),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.padding(14.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(
+                                        imageVector = Icons.Default.Warning,
+                                        contentDescription = null,
+                                        tint = CupertinoColors.systemOrange,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(7.dp))
+                                    Text(
+                                        text = "被动污染雷达 · 疑似 DNS 异常",
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = CupertinoColors.label
+                                    )
+                                }
+                                Spacer(modifier = Modifier.height(7.dp))
+                                Text(
+                                    text = alert.host,
+                                    fontSize = 16.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = CupertinoColors.label
+                                )
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    text = alert.reason,
+                                    fontSize = 12.sp,
+                                    lineHeight = 17.sp,
+                                    color = CupertinoColors.secondaryLabel
+                                )
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Text(
+                                    text = "上游 DNS：${alert.observedIps.joinToString()}",
+                                    fontSize = 10.sp,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    color = CupertinoColors.tertiaryLabel
+                                )
+                                if (alert.cachedCleanIps.isNotEmpty()) {
+                                    Text(
+                                        text = "已有 DoH 缓存：${alert.cachedCleanIps.joinToString()}",
+                                        fontSize = 10.sp,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                        color = CupertinoColors.tertiaryLabel
+                                    )
+                                }
+                                Text(
+                                    text = "已观察到 ${alert.occurrences} 次异常 · 仅使用本地记录和已有 DoH 缓存，不额外联网或上传域名",
+                                    fontSize = 10.sp,
+                                    lineHeight = 14.sp,
+                                    color = CupertinoColors.tertiaryLabel
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.End,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    TextButton(onClick = { DnsPollutionRadar.dismiss(alert.host) }) {
+                                        Text("忽略", color = CupertinoColors.secondaryLabel)
+                                    }
+                                    TextButton(onClick = { addDnsSuggestionRule(alert) }) {
+                                        Text("加入加速", color = CupertinoColors.brandPrimary, fontWeight = FontWeight.Bold)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(14.dp))
+            }
         }
 
         // Live Hit Activity Feed

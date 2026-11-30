@@ -248,6 +248,18 @@ object DoHResolver {
     fun resolveWithSource(hostname: String): ResolvedDnsResult? =
         resolveCandidates(hostname).firstOrNull()
 
+    /**
+     * Returns unexpired candidates already in memory without issuing a DNS request.
+     * Used by passive diagnostics to avoid sending additional browsing domains to DoH.
+     */
+    fun peekCachedCandidates(hostname: String): List<ResolvedDnsResult> {
+        val clean = hostname.lowercase().trim().trimEnd('.')
+        if (clean.isEmpty()) return emptyList()
+        val cached = cache[clean] ?: return emptyList()
+        if (System.currentTimeMillis() >= cached.expiresAtMs) return emptyList()
+        return cached.ips.map { ResolvedDnsResult(it, cached.source, cached.ttlSeconds) }
+    }
+
     fun resolveCandidates(hostname: String): List<ResolvedDnsResult> {
         val clean = hostname.lowercase().trim().trimEnd('.')
         if (clean.isEmpty()) return emptyList()

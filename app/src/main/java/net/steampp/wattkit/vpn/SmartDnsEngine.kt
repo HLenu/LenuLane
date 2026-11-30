@@ -1,6 +1,7 @@
 package net.steampp.wattkit.vpn
 
 import net.steampp.wattkit.proxy.DoHResolver
+import net.steampp.wattkit.proxy.DnsPollutionRadar
 import net.steampp.wattkit.proxy.RuleManager
 import net.steampp.wattkit.proxy.TrafficTelemetry
 import java.net.DatagramPacket
@@ -130,6 +131,12 @@ class SmartDnsEngine(
         val records = DnsPacketCodec.extractARecords(response, response.size)
         for ((ipInt, _) in records) {
             fakeIpPool.recordSnoopedIp(ipInt, question.qName)
+        }
+        if (question.qType == DnsPacketCodec.TYPE_A && records.isNotEmpty()) {
+            DnsPollutionRadar.observeResponse(
+                hostname = question.qName,
+                upstreamIps = records.map { DnsPacketCodec.ipIntToString(it.first) }
+            )
         }
 
         if (cacheKey != null && response.size >= 12) {
