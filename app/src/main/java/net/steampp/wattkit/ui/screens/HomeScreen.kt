@@ -2,7 +2,6 @@ package net.steampp.wattkit.ui.screens
 
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.rememberInfiniteTransition
@@ -342,7 +341,7 @@ fun HomeScreen(
                             Icon(
                                 imageVector = Icons.Default.PowerSettingsNew,
                                 contentDescription = null,
-                                tint = if (isVpnRunning) CupertinoColors.brandOnContainer else Color.White,
+                                tint = if (isVpnRunning) CupertinoColors.brandOnContainer else CupertinoColors.onBrandPrimary,
                                 modifier = Modifier.size(20.dp)
                             )
                             Spacer(modifier = Modifier.width(8.dp))
@@ -350,7 +349,7 @@ fun HomeScreen(
                                 text = if (isVpnRunning) "停止加速服务" else "开启双路径加速",
                                 fontSize = 16.sp,
                                 fontWeight = FontWeight.Bold,
-                                color = if (isVpnRunning) CupertinoColors.brandOnContainer else Color.White
+                                color = if (isVpnRunning) CupertinoColors.brandOnContainer else CupertinoColors.onBrandPrimary
                             )
                         }
                     }
@@ -585,6 +584,7 @@ fun HomeScreen(
                     subtitle = "独立运行 · 硬件加密",
                     icon = Icons.Default.Security,
                     iconBgColor = CupertinoColors.brandPrimary,
+                    iconTint = CupertinoColors.onBrandPrimary,
                     modifier = Modifier.weight(1f),
                     onClick = { onNavigateToTab(2) }
                 )
@@ -594,6 +594,7 @@ fun HomeScreen(
                     subtitle = "$enabledRuleCount/$totalRuleCount 条 · ${routingMode.displayName.substringBefore(" ")}",
                     icon = Icons.Default.Bolt,
                     iconBgColor = CupertinoColors.brandSecondary,
+                    iconTint = CupertinoColors.onBrandSecondary,
                     modifier = Modifier.weight(1f),
                     onClick = { onNavigateToTab(1) }
                 )
@@ -610,6 +611,7 @@ fun HomeScreen(
                     subtitle = "DoH + 严格 TLS 验证",
                     icon = Icons.Default.WifiTethering,
                     iconBgColor = CupertinoColors.systemTeal,
+                    iconTint = CupertinoColors.onBrandSecondary,
                     modifier = Modifier.weight(1f),
                     onClick = { onNavigateToTab(3) }
                 )
@@ -619,6 +621,7 @@ fun HomeScreen(
                     subtitle = "maFile 导入与校时",
                     icon = Icons.Default.People,
                     iconBgColor = CupertinoColors.brandPrimary,
+                    iconTint = CupertinoColors.onBrandPrimary,
                     modifier = Modifier.weight(1f),
                     onClick = { onNavigateToTab(2) }
                 )
@@ -843,6 +846,7 @@ fun ShortcutCard(
     subtitle: String,
     icon: ImageVector,
     iconBgColor: Color,
+    iconTint: Color = Color.White,
     modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
@@ -884,7 +888,7 @@ fun ShortcutCard(
                 Icon(
                     imageVector = icon,
                     contentDescription = null,
-                    tint = Color.White,
+                    tint = iconTint,
                     modifier = Modifier.size(18.dp)
                 )
             }

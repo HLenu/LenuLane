@@ -517,7 +517,7 @@ fun AuthenticatorScreen() {
                                         text = "导入 .maFile",
                                         fontSize = 14.sp,
                                         fontWeight = FontWeight.SemiBold,
-                                        color = Color.White
+                                        color = CupertinoColors.onBrandPrimary
                                     )
                                 }
                             }

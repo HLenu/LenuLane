@@ -128,6 +128,8 @@ object CupertinoColors {
 
     val brandPrimary get() = palette.brandPrimary
     val brandSecondary get() = palette.brandSecondary
+    val onBrandPrimary get() = if (isDark) Color(0xFF111723) else Color.White
+    val onBrandSecondary get() = Color(0xFF1A2336)
     val brandContainer get() = palette.brandContainer
     val brandOnContainer get() = palette.brandOnContainer
     val cardBorder get() = palette.cardBorder
