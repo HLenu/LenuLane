@@ -96,6 +96,13 @@ fun HomeScreen(
         }
     }
 
+    LaunchedEffect(Unit) {
+        while (true) {
+            DnsPollutionRadar.pruneExpired()
+            delay(60_000L)
+        }
+    }
+
     fun addDnsSuggestionRule(alert: DnsPollutionAlert) {
         val existing = RuleManager.snapshotRules().firstOrNull { rule ->
             rule.isCustom && rule.domains.any { it.equals(alert.host, ignoreCase = true) }
