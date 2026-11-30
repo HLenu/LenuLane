@@ -34,6 +34,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import net.steampp.wattkit.proxy.*
+import net.steampp.wattkit.ui.cupertino.AppAppearance
+import net.steampp.wattkit.ui.cupertino.ThemeMode
 import net.steampp.wattkit.ui.cupertino.*
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -43,6 +45,8 @@ import java.util.Locale
 fun SettingsScreen() {
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
+    val themeMode by AppAppearance.themeMode.collectAsStateWithLifecycle()
+    var showThemeDialog by remember { mutableStateOf(false) }
     var isPinging by remember { mutableStateOf(false) }
     var isGeneratingHosts by remember { mutableStateOf(false) }
     var generatedHostsText by remember { mutableStateOf<String?>(null) }
@@ -470,6 +474,32 @@ fun SettingsScreen() {
         }
 
 
+
+        // Section: Appearance and design system
+        item {
+            CupertinoSection(
+                title = "外观",
+                footer = "默认跟随系统，也可以单独固定浅色或深色模式。"
+            ) {
+                CupertinoCell(
+                    title = "外观模式",
+                    subtitle = "统一调整页面、卡片、输入框和系统栏配色",
+                    icon = Icons.Default.Palette,
+                    iconBackgroundColor = CupertinoColors.systemPurple,
+                    showDivider = false,
+                    onClick = { showThemeDialog = true },
+                    trailingContent = {
+                        Text(
+                            themeMode.displayName,
+                            fontSize = 12.sp,
+                            color = CupertinoColors.secondaryLabel
+                        )
+                    }
+                )
+            }
+            Spacer(modifier = Modifier.height(16.dp))
+        }
+
         // Section: System control surface and launcher shortcuts
         item {
             CupertinoSection(
@@ -698,6 +728,51 @@ fun SettingsScreen() {
         }
     }
 
+
+
+    if (showThemeDialog) {
+        AlertDialog(
+            onDismissRequest = { showThemeDialog = false },
+            containerColor = CupertinoColors.secondarySystemGroupedBackground,
+            title = { Text("选择外观模式", fontWeight = FontWeight.Bold) },
+            text = {
+                Column {
+                    ThemeMode.values().forEach { mode ->
+                        TextButton(
+                            onClick = {
+                                AppAppearance.setThemeMode(context, mode)
+                                showThemeDialog = false
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    mode.displayName,
+                                    color = if (themeMode == mode) CupertinoColors.brandPrimary else CupertinoColors.label
+                                )
+                                Spacer(modifier = Modifier.weight(1f))
+                                if (themeMode == mode) {
+                                    Icon(
+                                        imageVector = Icons.Default.Check,
+                                        contentDescription = "当前模式",
+                                        tint = CupertinoColors.brandPrimary
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showThemeDialog = false }) {
+                    Text("关闭", color = CupertinoColors.brandPrimary)
+                }
+            }
+        )
+    }
 
     if (showApplyModeDialog) {
         val report = urlReport

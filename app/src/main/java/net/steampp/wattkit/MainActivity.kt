@@ -19,6 +19,7 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
@@ -42,7 +43,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
+import net.steampp.wattkit.ui.cupertino.AppAppearance
 import net.steampp.wattkit.ui.cupertino.CupertinoColors
+import net.steampp.wattkit.ui.cupertino.ThemeMode
 import net.steampp.wattkit.ui.cupertino.liquidGlass
 import net.steampp.wattkit.ui.screens.AccelerationScreen
 import net.steampp.wattkit.ui.screens.AuthenticatorScreen
@@ -69,17 +73,29 @@ class MainActivity : FragmentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        AppAppearance.initialize(this)
         selectedTabState.intValue = intent.readInitialTab(0)
-        // iOS Default Light Mode: white background with dark status bar icons
+        val systemDark = (resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
+            android.content.res.Configuration.UI_MODE_NIGHT_YES
+        val initialDark = AppAppearance.themeMode.value.resolve(systemDark)
+        CupertinoColors.isDark = initialDark
         enableEdgeToEdge(
-            statusBarStyle = SystemBarStyle.light(
-                android.graphics.Color.TRANSPARENT,
-                android.graphics.Color.TRANSPARENT
-            ),
-            navigationBarStyle = SystemBarStyle.light(
-                android.graphics.Color.TRANSPARENT,
-                android.graphics.Color.TRANSPARENT
-            )
+            statusBarStyle = if (initialDark) {
+                SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+            } else {
+                SystemBarStyle.light(
+                    android.graphics.Color.TRANSPARENT,
+                    android.graphics.Color.TRANSPARENT
+                )
+            },
+            navigationBarStyle = if (initialDark) {
+                SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+            } else {
+                SystemBarStyle.light(
+                    android.graphics.Color.TRANSPARENT,
+                    android.graphics.Color.TRANSPARENT
+                )
+            }
         )
         setContent {
             WattKitCupertinoApp(selectedTabState)
@@ -97,6 +113,8 @@ class MainActivity : FragmentActivity() {
 fun WattKitCupertinoApp(selectedTabState: MutableIntState) {
     val context = LocalContext.current
     var selectedTab by selectedTabState
+    val themeMode by AppAppearance.themeMode.collectAsStateWithLifecycle()
+    val isDark = themeMode.resolve(isSystemInDarkTheme())
     val isVpnRunning by WattVpnService.isRunning.collectAsStateWithLifecycle()
     val isSystemManaged by WattVpnService.isSystemManaged.collectAsStateWithLifecycle()
 
@@ -170,6 +188,44 @@ fun WattKitCupertinoApp(selectedTabState: MutableIntState) {
         }
     }
 
+    SideEffect {
+        CupertinoColors.isDark = isDark
+        (context as? Activity)?.window?.let { window ->
+            val controller = WindowCompat.getInsetsController(window, window.decorView)
+            controller.isAppearanceLightStatusBars = !isDark
+            controller.isAppearanceLightNavigationBars = !isDark
+        }
+    }
+
+    val colorScheme = if (isDark) {
+        darkColorScheme(
+            primary = CupertinoColors.brandPrimary,
+            onPrimary = Color(0xFF111723),
+            secondary = CupertinoColors.brandSecondary,
+            onSecondary = Color(0xFF111723),
+            background = CupertinoColors.systemGroupedBackground,
+            surface = CupertinoColors.secondarySystemGroupedBackground,
+            onSurface = CupertinoColors.label,
+            surfaceVariant = CupertinoColors.tertiarySystemGroupedBackground,
+            onSurfaceVariant = CupertinoColors.secondaryLabel,
+            error = CupertinoColors.systemRed
+        )
+    } else {
+        lightColorScheme(
+            primary = CupertinoColors.brandPrimary,
+            onPrimary = Color.White,
+            secondary = CupertinoColors.brandSecondary,
+            onSecondary = Color.White,
+            background = CupertinoColors.systemGroupedBackground,
+            surface = CupertinoColors.secondarySystemGroupedBackground,
+            onSurface = CupertinoColors.label,
+            surfaceVariant = CupertinoColors.tertiarySystemGroupedBackground,
+            onSurfaceVariant = CupertinoColors.secondaryLabel,
+            error = CupertinoColors.systemRed
+        )
+    }
+
+    MaterialTheme(colorScheme = colorScheme) {
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -273,6 +329,7 @@ fun WattKitCupertinoApp(selectedTabState: MutableIntState) {
                 )
             }
         }
+    }
     }
 }
 

@@ -645,7 +645,7 @@ private fun LaneFlowCard(
 ) {
     Surface(
         shape = RoundedCornerShape(14.dp),
-        color = Color(0xFFF3F6FC),
+        color = CupertinoColors.secondarySystemGroupedBackground,
         border = BorderStroke(0.5.dp, CupertinoColors.cardBorder),
         modifier = Modifier.fillMaxWidth()
     ) {
