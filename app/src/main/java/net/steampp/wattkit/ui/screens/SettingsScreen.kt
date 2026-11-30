@@ -48,6 +48,10 @@ fun SettingsScreen() {
     var generatedHostsText by remember { mutableStateOf<String?>(null) }
     var results by remember { mutableStateOf<List<DiagnosticResult>>(emptyList()) }
     var hostsResult by remember { mutableStateOf<HostsInspectionResult?>(null) }
+    var urlInput by remember { mutableStateOf("") }
+    var isUrlDiagnosing by remember { mutableStateOf(false) }
+    var urlReport by remember { mutableStateOf<UrlDiagnosticReport?>(null) }
+    var showApplyModeDialog by remember { mutableStateOf(false) }
     val recentConnections by TrafficTelemetry.recentConnections.collectAsStateWithLifecycle()
     val targets = remember { NetworkDiagnostics.defaultTargets }
     val timeFormatter = remember { SimpleDateFormat("HH:mm:ss", Locale.US) }
@@ -78,6 +82,52 @@ fun SettingsScreen() {
         }
     }
 
+    fun runUrlDiagnosis() {
+        if (isUrlDiagnosing) return
+        isUrlDiagnosing = true
+        urlReport = null
+        coroutineScope.launch {
+            try {
+                urlReport = NetworkDiagnostics.diagnoseUrl(urlInput)
+            } catch (e: Exception) {
+                Toast.makeText(context, "诊断失败：${e.message ?: e.javaClass.simpleName}", Toast.LENGTH_LONG).show()
+            } finally {
+                isUrlDiagnosing = false
+            }
+        }
+    }
+
+    fun saveDiagnosticRule(applyRecommendedMode: Boolean) {
+        val report = urlReport ?: return
+        val strategy = report.recommendedStrategy ?: return
+        val recommendedMode = report.recommendedTlsMode
+        if (applyRecommendedMode && recommendedMode != null) {
+            RuleManager.setTlsFragmentEnabled(true)
+            RuleManager.setTlsDesyncMode(recommendedMode)
+        }
+
+        val existingCustom = RuleManager.snapshotRules().firstOrNull { rule ->
+            rule.isCustom && rule.domains.any { it.equals(report.host, ignoreCase = true) }
+        }
+        val saved = if (existingCustom != null) {
+            RuleManager.setRuleEnabled(existingCustom.id, true)
+            RuleManager.setRuleStrategy(existingCustom.id, strategy)
+            true
+        } else {
+            RuleManager.addCustomRule(
+                name = "诊断 · ${report.host}",
+                domainInput = report.host,
+                category = RuleCategory.TOOLS,
+                strategy = strategy
+            )
+        }
+        Toast.makeText(
+            context,
+            if (saved) "已添加 ${report.host} 加速规则" else "规则创建失败，请检查域名",
+            Toast.LENGTH_LONG
+        ).show()
+    }
+
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
@@ -92,7 +142,117 @@ fun SettingsScreen() {
             )
         }
 
-        // Section 1: Real Full-Pipeline Diagnostic Radar
+
+        // Section 1: User-entered URL diagnostic wizard
+        item {
+            CupertinoSection(
+                title = "打不开？自助诊断",
+                footer = "按 DNS → TCP → TLS/HTTP 分阶段验证。DNS 地址不一致可能来自 CDN/地理调度，不会单独被判定为污染；TLS 使用 Android 系统 CA 严格校验。"
+            ) {
+                Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
+                    CupertinoSearchField(
+                        value = urlInput,
+                        onValueChange = {
+                            urlInput = it
+                            urlReport = null
+                        },
+                        placeholder = "输入网址，例如 https://example.com",
+                        showSearchIcon = false
+                    )
+                }
+                CupertinoCell(
+                    title = if (isUrlDiagnosing) "正在诊断…" else "开始诊断",
+                    subtitle = "检测系统 DNS、DoH、TCP 连通性及 TLS 分片路径",
+                    icon = Icons.Default.Search,
+                    iconBackgroundColor = CupertinoColors.brandPrimary,
+                    showDivider = urlReport != null,
+                    onClick = { runUrlDiagnosis() },
+                    trailingContent = {
+                        if (isUrlDiagnosing) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                color = CupertinoColors.brandPrimary,
+                                strokeWidth = 2.dp
+                            )
+                        } else {
+                            Text("诊断", fontSize = 13.sp, color = CupertinoColors.brandPrimary)
+                        }
+                    }
+                )
+                urlReport?.let { report ->
+                    Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
+                        Text(
+                            text = report.summary,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = CupertinoColors.label
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = report.normalizedUrl,
+                            fontSize = 11.sp,
+                            color = CupertinoColors.secondaryLabel
+                        )
+                    }
+                    report.stages.forEach { stage ->
+                        val stageColor = when (stage.status) {
+                            DiagnosticStageStatus.SUCCESS -> CupertinoColors.systemGreen
+                            DiagnosticStageStatus.WARNING -> CupertinoColors.systemOrange
+                            DiagnosticStageStatus.FAILURE -> CupertinoColors.systemRed
+                            DiagnosticStageStatus.INFO -> CupertinoColors.systemGray3
+                        }
+                        val stageIcon = when (stage.status) {
+                            DiagnosticStageStatus.SUCCESS -> Icons.Default.CheckCircle
+                            DiagnosticStageStatus.WARNING -> Icons.Default.Warning
+                            DiagnosticStageStatus.FAILURE -> Icons.Default.ErrorOutline
+                            DiagnosticStageStatus.INFO -> Icons.Default.Info
+                        }
+                        CupertinoCell(
+                            title = stage.title,
+                            subtitle = stage.detail,
+                            icon = stageIcon,
+                            iconBackgroundColor = stageColor,
+                            trailingContent = {
+                                stage.latencyMs?.let {
+                                    Text(
+                                        text = "${it} ms",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = CupertinoColors.secondaryLabel
+                                    )
+                                }
+                            }
+                        )
+                    }
+                    if (report.recommendedStrategy != null) {
+                        CupertinoCell(
+                            title = "创建加速规则",
+                            subtitle = "${report.host} · ${report.recommendedStrategy.displayName}" +
+                                (report.recommendedTlsMode?.let { " · ${it.displayName}" } ?: ""),
+                            icon = Icons.Default.AddCircle,
+                            iconBackgroundColor = CupertinoColors.brandPrimary,
+                            showDivider = false,
+                            onClick = {
+                                val mode = report.recommendedTlsMode
+                                if (mode != null &&
+                                    (!RuleManager.tlsFragmentEnabled.value || RuleManager.tlsDesyncMode.value != mode)
+                                ) {
+                                    showApplyModeDialog = true
+                                } else {
+                                    saveDiagnosticRule(applyRecommendedMode = false)
+                                }
+                            },
+                            trailingContent = {
+                                Text("添加", fontSize = 13.sp, color = CupertinoColors.brandPrimary)
+                            }
+                        )
+                    }
+                }
+            }
+            Spacer(modifier = Modifier.height(16.dp))
+        }
+
+        // Section 2: Real Full-Pipeline Diagnostic Radar
         item {
             CupertinoSection(
                 title = "全链路加速雷达 (DoH + TLS 分片 + 严格证书校验)",
@@ -470,6 +630,38 @@ fun SettingsScreen() {
         item {
             Spacer(modifier = Modifier.height(120.dp))
         }
+    }
+
+
+    if (showApplyModeDialog) {
+        val report = urlReport
+        val recommendedMode = report?.recommendedTlsMode
+        AlertDialog(
+            onDismissRequest = { showApplyModeDialog = false },
+            containerColor = CupertinoColors.secondarySystemGroupedBackground,
+            title = { Text("应用诊断建议的全局分片模式？", fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    "诊断显示 ${recommendedMode?.displayName ?: "推荐模式"} 能完成严格 TLS 握手。应用后会启用 TLS 分片，并改变全局模式，影响所有使用 DoH + TLS 分片策略的规则。",
+                    color = CupertinoColors.secondaryLabel
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showApplyModeDialog = false
+                        saveDiagnosticRule(applyRecommendedMode = true)
+                    }
+                ) {
+                    Text("应用并创建规则", color = CupertinoColors.brandPrimary, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showApplyModeDialog = false }) {
+                    Text("取消", color = CupertinoColors.secondaryLabel)
+                }
+            }
+        )
     }
 
     generatedHostsText?.let { hostsText ->
