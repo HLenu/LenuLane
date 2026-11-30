@@ -744,10 +744,17 @@ fun AuthenticatorScreen() {
                 footer = "LenuLane 令牌遵循 Steam Guard RFC-6238 规范，经 Android Keystore AES-256-GCM 加密落盘，且时钟校准独立于加速开关运行。"
             ) {
                 CupertinoCell(
-                    title = "导入 .maFile / otpauth:// / 备份",
-                    subtitle = "支持 maFile JSON、标准 otpauth://totp 链接或批量备份 JSON",
+                    title = "从文件导入 .maFile / 加密备份",
+                    subtitle = "选择 Steam maFile 或 LenuLane .llbackup 文件",
                     icon = Icons.Default.FileOpen,
                     iconBackgroundColor = CupertinoColors.systemTeal,
+                    onClick = { importDocumentLauncher.launch(arrayOf("*/*")) }
+                )
+                CupertinoCell(
+                    title = "粘贴导入 otpauth:// / JSON",
+                    subtitle = "支持单个 maFile JSON、otpauth://totp 链接或旧版 JSON 数组",
+                    icon = Icons.Default.ContentPaste,
+                    iconBackgroundColor = CupertinoColors.systemBlue,
                     onClick = { showMaFileDialog = true }
                 )
                 CupertinoCell(
@@ -767,18 +774,12 @@ fun AuthenticatorScreen() {
                 )
                 if (accounts.isNotEmpty()) {
                     CupertinoCell(
-                        title = "导出账号备份 JSON",
-                        subtitle = "生成完整令牌 JSON 备份供迁移或离线留存",
+                        title = "导出加密备份文件",
+                        subtitle = "口令加密 .llbackup，可跨设备恢复",
                         icon = Icons.Default.Download,
                         iconBackgroundColor = CupertinoColors.brandPrimary,
                         showDivider = false,
-                        onClick = {
-                            val json = storage.exportAccountsJson()
-                            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            clipboard.setPrimaryClip(ClipData.newPlainText("LenuLane Backup", json))
-                            exportedBackupJson = json
-                            Toast.makeText(context, "备份 JSON 已复制到剪贴板", Toast.LENGTH_SHORT).show()
-                        }
+                        onClick = { showExportPasswordDialog = true }
                     )
                 }
             }
