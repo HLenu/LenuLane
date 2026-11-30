@@ -757,7 +757,7 @@ fun AuthenticatorScreen() {
                             Spacer(modifier = Modifier.height(10.dp))
                             Surface(
                                 shape = RoundedCornerShape(12.dp),
-                                color = Color(0xFFF3F6FC),
+                                color = CupertinoColors.secondarySystemGroupedBackground,
                                 border = BorderStroke(0.5.dp, CupertinoColors.cardBorder),
                                 modifier = Modifier
                                     .fillMaxWidth()

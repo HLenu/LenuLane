@@ -609,7 +609,7 @@ fun HomeScreen(
                     title = "链路诊断雷达",
                     subtitle = "DoH + 严格 TLS 验证",
                     icon = Icons.Default.WifiTethering,
-                    iconBgColor = Color(0xFF6B8AC4),
+                    iconBgColor = CupertinoColors.systemTeal,
                     modifier = Modifier.weight(1f),
                     onClick = { onNavigateToTab(3) }
                 )
@@ -618,7 +618,7 @@ fun HomeScreen(
                     title = "账号与密钥",
                     subtitle = "maFile 导入与校时",
                     icon = Icons.Default.People,
-                    iconBgColor = Color(0xFF475C89),
+                    iconBgColor = CupertinoColors.brandPrimary,
                     modifier = Modifier.weight(1f),
                     onClick = { onNavigateToTab(2) }
                 )

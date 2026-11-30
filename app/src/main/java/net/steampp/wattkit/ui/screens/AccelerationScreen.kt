@@ -1000,13 +1000,13 @@ private fun formatBytes(bytes: Long): String = when {
 
 private fun getRuleIconAndColor(category: RuleCategory): Pair<ImageVector, Color> {
     return when (category) {
-        RuleCategory.STEAM -> Pair(Icons.Default.SportsEsports, Color(0xFF53699A))
-        RuleCategory.PIXIV -> Pair(Icons.Default.Brush, Color(0xFF7B73BA))
-        RuleCategory.GAMING -> Pair(Icons.Default.Gamepad, Color(0xFF6B8AC4))
-        RuleCategory.MODS -> Pair(Icons.Default.Extension, Color(0xFF8AA8DC))
-        RuleCategory.DEV -> Pair(Icons.Default.Code, Color(0xFF4F7B8E))
-        RuleCategory.COMMUNITY -> Pair(Icons.Default.Forum, Color(0xFF5D6D9E))
-        RuleCategory.TOOLS -> Pair(Icons.Default.Build, Color(0xFF6383B8))
-        RuleCategory.ALL -> Pair(Icons.Default.Language, Color(0xFF53699A))
+        RuleCategory.STEAM -> Pair(Icons.Default.SportsEsports, CupertinoColors.brandPrimary)
+        RuleCategory.PIXIV -> Pair(Icons.Default.Brush, CupertinoColors.systemPurple)
+        RuleCategory.GAMING -> Pair(Icons.Default.Gamepad, CupertinoColors.systemTeal)
+        RuleCategory.MODS -> Pair(Icons.Default.Extension, CupertinoColors.brandSecondary)
+        RuleCategory.DEV -> Pair(Icons.Default.Code, CupertinoColors.systemGreen)
+        RuleCategory.COMMUNITY -> Pair(Icons.Default.Forum, CupertinoColors.systemIndigo)
+        RuleCategory.TOOLS -> Pair(Icons.Default.Build, CupertinoColors.systemTeal)
+        RuleCategory.ALL -> Pair(Icons.Default.Language, CupertinoColors.brandPrimary)
     }
 }

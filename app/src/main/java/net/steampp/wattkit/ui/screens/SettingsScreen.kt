@@ -638,7 +638,7 @@ fun SettingsScreen() {
                     title = "自适应 TLS 分片与节点优选",
                     subtitle = "记录层/TCP 层自适应抗阻断与候选 IP EWMA 延迟排序",
                     icon = Icons.Default.Security,
-                    iconBackgroundColor = Color(0xFF6B8AC4),
+                    iconBackgroundColor = CupertinoColors.systemTeal,
                     trailingContent = {
                         Text(
                             text = "严格 CA",
