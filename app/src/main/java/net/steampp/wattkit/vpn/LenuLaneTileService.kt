@@ -12,7 +12,6 @@ import android.service.quicksettings.TileService
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.collect
@@ -101,10 +100,12 @@ class LenuLaneTileService : TileService() {
                 else -> "点击启动"
             }
         }
-        tile.contentDescription = when {
-            managed -> "LenuLane VPN 由系统始终开启管理"
-            active -> "LenuLane VPN 正在运行或启动中"
-            else -> "LenuLane VPN 已停止，点击启动"
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            tile.contentDescription = when {
+                managed -> "LenuLane VPN 由系统始终开启管理"
+                active -> "LenuLane VPN 正在运行或启动中"
+                else -> "LenuLane VPN 已停止，点击启动"
+            }
         }
         tile.updateTile()
     }

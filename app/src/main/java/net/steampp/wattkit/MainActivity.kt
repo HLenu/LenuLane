@@ -58,8 +58,13 @@ class MainActivity : FragmentActivity() {
     private val selectedTabState = mutableIntStateOf(0)
 
     private fun Intent.readInitialTab(defaultTab: Int): Int {
-        val stringValue = getStringExtra(EXTRA_INITIAL_TAB)?.toIntOrNull()
-        return (stringValue ?: getIntExtra(EXTRA_INITIAL_TAB, defaultTab)).coerceIn(0, 3)
+        val rawValue = extras?.get(EXTRA_INITIAL_TAB)
+        val parsed = when (rawValue) {
+            is Number -> rawValue.toInt()
+            is String -> rawValue.toIntOrNull()
+            else -> null
+        }
+        return (parsed ?: defaultTab).coerceIn(0, 3)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
