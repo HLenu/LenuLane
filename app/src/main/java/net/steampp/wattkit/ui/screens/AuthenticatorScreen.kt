@@ -6,6 +6,8 @@ import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.PersistableBundle
 import android.view.WindowManager
 import android.widget.Toast
@@ -128,7 +130,8 @@ fun AuthenticatorScreen() {
     var hasDecryptError by remember { mutableStateOf(false) }
 
     // Load encrypted Keystore vault off the main thread and clean up legacy dummy account if present
-    LaunchedEffect(storage) {
+    LaunchedEffect(storage, requireBiometricUnlock, biometricUnlocked) {
+        if (requireBiometricUnlock && !biometricUnlocked) return@LaunchedEffect
         val (loaded, decryptFailed) = withContext(Dispatchers.IO) {
             val initial = storage.getAccounts()
             val hasLegacyFake = initial.any {
@@ -297,12 +300,12 @@ fun AuthenticatorScreen() {
             }
         }
         clipboard.setPrimaryClip(clip)
-        coroutineScope.launch {
-            delay(60_000L)
+        val applicationContext = context.applicationContext
+        Handler(Looper.getMainLooper()).postDelayed({
             val currentText = clipboard.primaryClip
                 ?.takeIf { it.itemCount > 0 }
                 ?.getItemAt(0)
-                ?.coerceToText(context)
+                ?.coerceToText(applicationContext)
                 ?.toString()
             if (currentText == value) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
@@ -311,7 +314,7 @@ fun AuthenticatorScreen() {
                     clipboard.setPrimaryClip(ClipData.newPlainText("", ""))
                 }
             }
-        }
+        }, 60_000L)
         Toast.makeText(context, successMessage, Toast.LENGTH_SHORT).show()
     }
 

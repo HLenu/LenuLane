@@ -126,7 +126,7 @@ class WattVpnService : VpnService() {
             val mode = RuleManager.routingMode.value
             failureReason = ""
             _isSystemManaged.value = startedBySystem ||
-                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && isAlwaysOn)
+                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && isAlwaysOn())
             _serviceStatus.value = "正在启动"
             Log.i(tag, "Starting WattKit VPN Service (mode=$mode, systemManaged=${_isSystemManaged.value})...")
 
