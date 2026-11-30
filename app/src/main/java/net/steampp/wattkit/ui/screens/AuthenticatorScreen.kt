@@ -1,8 +1,13 @@
 package net.steampp.wattkit.ui.screens
 
+import android.app.Activity
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
+import android.os.Build
+import android.os.PersistableBundle
+import android.view.WindowManager
 import android.widget.Toast
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.BorderStroke
@@ -44,6 +49,17 @@ fun AuthenticatorScreen() {
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
     val storage = remember { AccountStorage.get(context) }
+
+    DisposableEffect(context) {
+        val window = (context as? Activity)?.window
+        val alreadySecure = window?.let {
+            (it.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE) != 0
+        } ?: false
+        window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        onDispose {
+            if (!alreadySecure) window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
+    }
 
     var accounts by remember { mutableStateOf<List<SteamAccount>>(emptyList()) }
     var hasDecryptError by remember { mutableStateOf(false) }
