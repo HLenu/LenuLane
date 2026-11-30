@@ -105,7 +105,13 @@ fun HomeScreen(
 
     fun addDnsSuggestionRule(alert: DnsPollutionAlert) {
         val existing = RuleManager.snapshotRules().firstOrNull { rule ->
-            rule.isCustom && rule.domains.any { it.equals(alert.host, ignoreCase = true) }
+            rule.domains.any { rawPattern ->
+                val pattern = rawPattern.lowercase().trim().trimEnd('.').removePrefix("*.")
+                pattern.isNotEmpty() && (
+                    alert.host.equals(pattern, ignoreCase = true) ||
+                        alert.host.endsWith(".$pattern", ignoreCase = true)
+                )
+            }
         }
         val saved = if (existing != null) {
             RuleManager.setRuleEnabled(existing.id, true)
