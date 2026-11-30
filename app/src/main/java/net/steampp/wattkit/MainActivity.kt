@@ -75,6 +75,7 @@ fun WattKitCupertinoApp() {
     val context = LocalContext.current
     var selectedTab by remember { mutableIntStateOf(0) }
     val isVpnRunning by WattVpnService.isRunning.collectAsStateWithLifecycle()
+    val isSystemManaged by WattVpnService.isSystemManaged.collectAsStateWithLifecycle()
 
     fun startVpnService() {
         val intent = Intent(context, WattVpnService::class.java).apply {
@@ -117,7 +118,9 @@ fun WattKitCupertinoApp() {
     }
 
     fun toggleVpn() {
-        if (isVpnRunning) {
+        if (isVpnRunning && isSystemManaged) {
+            Toast.makeText(context, "VPN 由系统始终开启管理，请在系统 VPN 设置中关闭", Toast.LENGTH_LONG).show()
+        } else if (isVpnRunning) {
             val intent = Intent(context, WattVpnService::class.java).apply {
                 action = WattVpnService.ACTION_STOP
             }
@@ -133,7 +136,9 @@ fun WattKitCupertinoApp() {
     }
 
     fun restartVpn() {
-        if (isVpnRunning) {
+        if (isVpnRunning && isSystemManaged) {
+            Toast.makeText(context, "VPN 由系统始终开启管理，请在系统 VPN 设置中调整", Toast.LENGTH_LONG).show()
+        } else if (isVpnRunning) {
             val intent = Intent(context, WattVpnService::class.java).apply {
                 action = WattVpnService.ACTION_RESTART
                 putExtra(WattVpnService.EXTRA_APP_REQUEST, true)

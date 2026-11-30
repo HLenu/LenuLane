@@ -71,6 +71,9 @@ class WattVpnService : VpnService() {
         private val _serviceStatus = MutableStateFlow("未启动")
         val serviceStatus = _serviceStatus.asStateFlow()
 
+        private val _isSystemManaged = MutableStateFlow(false)
+        val isSystemManaged = _isSystemManaged.asStateFlow()
+
         private val _startTime = MutableStateFlow(0L)
         val startTime = _startTime.asStateFlow()
 
@@ -122,8 +125,10 @@ class WattVpnService : VpnService() {
             if (_isRunning.value) return
             val mode = RuleManager.routingMode.value
             failureReason = ""
+            _isSystemManaged.value = startedBySystem ||
+                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && isAlwaysOn)
             _serviceStatus.value = "正在启动"
-            Log.i(tag, "Starting WattKit VPN Service (mode=$mode, systemManaged=$startedBySystem)...")
+            Log.i(tag, "Starting WattKit VPN Service (mode=$mode, systemManaged=${_isSystemManaged.value})...")
 
             try {
                 createNotificationChannel()
@@ -432,6 +437,7 @@ class WattVpnService : VpnService() {
                 if (foregroundStarted) stopForeground(STOP_FOREGROUND_REMOVE)
                 foregroundStarted = false
                 failureReason = ""
+                _isSystemManaged.value = false
                 stopSelf()
             }
         }
@@ -537,7 +543,7 @@ class WattVpnService : VpnService() {
         val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("LenuLane · $status")
             .setContentText(content)
-            .setSubText(if (startedBySystem) "由系统始终开启 VPN 管理" else "本地双路径加速")
+            .setSubText(if (_isSystemManaged.value) "由系统始终开启 VPN 管理" else "本地双路径加速")
             .setSmallIcon(R.drawable.ic_stat_lenulane)
             .setContentIntent(openIntent)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
@@ -549,7 +555,7 @@ class WattVpnService : VpnService() {
 
         // Android controls Always-on VPN lifecycle; do not offer a manual disconnect action
         // for a service instance started by the system.
-        if (!startedBySystem && status != "启动失败") {
+        if (!_isSystemManaged.value && status != "启动失败") {
             val stopIntent = PendingIntent.getService(
                 this,
                 STOP_REQUEST_CODE,
