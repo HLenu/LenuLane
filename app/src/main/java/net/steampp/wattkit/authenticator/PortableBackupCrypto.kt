@@ -61,16 +61,16 @@ object PortableBackupCrypto {
         if (!isBackupFile(data) || passphrase.size < MIN_PASSPHRASE_LENGTH) return null
         return try {
             val buffer = ByteBuffer.wrap(data)
-            val magic = ByteArray(MAGIC.size).also(buffer::get)
+            val magic = ByteArray(MAGIC.size).also { buffer.get(it) }
             if (!magic.contentEquals(MAGIC)) return null
             val version = buffer.get().toInt() and 0xff
             if (version != VERSION) return null
             val iterations = buffer.int
             if (iterations !in ITERATIONS..MAX_ACCEPTED_ITERATIONS) return null
-            val salt = ByteArray(SALT_SIZE).also(buffer::get)
-            val iv = ByteArray(IV_SIZE).also(buffer::get)
+            val salt = ByteArray(SALT_SIZE).also { buffer.get(it) }
+            val iv = ByteArray(IV_SIZE).also { buffer.get(it) }
             val header = data.copyOfRange(0, HEADER_SIZE)
-            val cipherText = ByteArray(buffer.remaining()).also(buffer::get)
+            val cipherText = ByteArray(buffer.remaining()).also { buffer.get(it) }
             val key = deriveKey(passphrase, salt, iterations)
             try {
                 val cipher = Cipher.getInstance("AES/GCM/NoPadding")

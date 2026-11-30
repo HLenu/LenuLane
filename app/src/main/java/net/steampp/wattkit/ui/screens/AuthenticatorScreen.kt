@@ -142,6 +142,9 @@ fun AuthenticatorScreen() {
                 }
                 if (bytes == null) {
                     Toast.makeText(context, "无法读取所选文件", Toast.LENGTH_LONG).show()
+                } else if (bytes.size > 2 * 1024 * 1024) {
+                    bytes.fill(0)
+                    Toast.makeText(context, "文件超过 2 MiB，已拒绝导入", Toast.LENGTH_LONG).show()
                 } else if (PortableBackupCrypto.isBackupFile(bytes)) {
                     pendingImportBytes = bytes
                     showImportPasswordDialog = true

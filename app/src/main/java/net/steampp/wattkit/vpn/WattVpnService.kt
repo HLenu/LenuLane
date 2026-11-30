@@ -114,7 +114,7 @@ class WattVpnService : VpnService() {
                 }
             }
         }
-        return START_STICKY
+        return START_REDELIVER_INTENT
     }
 
     private fun startVpn() {
