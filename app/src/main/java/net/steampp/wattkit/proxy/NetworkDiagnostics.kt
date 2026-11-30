@@ -385,6 +385,7 @@ object NetworkDiagnostics {
             dohResults.isEmpty() -> DiagnosticStageStatus.FAILURE
             suspiciousIps.isNotEmpty() -> DiagnosticStageStatus.WARNING
             systemDnsIps.isEmpty() -> DiagnosticStageStatus.WARNING
+            systemIpv4.isEmpty() -> DiagnosticStageStatus.WARNING
             dnsMismatch -> DiagnosticStageStatus.WARNING
             else -> DiagnosticStageStatus.SUCCESS
         }
@@ -395,6 +396,8 @@ object NetworkDiagnostics {
                 "系统 DNS 返回疑似异常/保留地址 ${suspiciousIps.take(3).joinToString()}；DoH：${dohIps.take(3).joinToString()}。这是风险信号，不单独构成污染结论。"
             systemDnsIps.isEmpty() ->
                 "系统 DNS 未返回地址，DoH ${dohResults.first().source} 解析成功：${dohIps.take(3).joinToString()}"
+            systemIpv4.isEmpty() ->
+                "系统 DNS 未返回 IPv4 A 记录（可能仅返回 IPv6）；当前 DoH IPv4 解析成功：${dohIps.take(3).joinToString()}"
             hasFakeIp ->
                 "系统 DNS 包含 198.18/15 保留测试网段（若当前启用 LenuLane Fake-IP，这是预期结果）；DoH：${dohIps.take(3).joinToString()}"
             dnsMismatch ->
@@ -490,7 +493,7 @@ object NetworkDiagnostics {
             )
             if (reached) {
                 successfulHttpCode = outcome.httpCode
-                if (port == 443) {
+                if (port == 443 && isHttps) {
                     recommendedStrategy = if (fragment) {
                         AccelerationStrategy.DOH_TLS_FRAGMENT
                     } else {
@@ -505,6 +508,8 @@ object NetworkDiagnostics {
         val summary = when {
             successfulHttpCode == 0 ->
                 "未能完成严格 TLS/HTTP 探测。请结合 DNS 与 TCP 阶段定位问题；当前结果不足以单独断言 DNS 污染。"
+            !isHttps ->
+                "HTTP 目标可达，但没有验证 TLS；不能据此推荐 HTTPS 加速规则。"
             port != 443 ->
                 "目标已完成 HTTP${if (isHttps) "S" else ""} 探测，但当前自定义规则仅支持 443 端口，不能直接生成对应规则。"
             recommendedStrategy == AccelerationStrategy.CLEAN_DNS_DIRECT ->
