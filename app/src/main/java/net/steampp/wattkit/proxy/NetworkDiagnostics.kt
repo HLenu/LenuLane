@@ -8,6 +8,7 @@ import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody
+import net.steampp.wattkit.vpn.DnsPacketCodec
 import java.io.File
 import java.io.IOException
 import java.net.InetAddress
