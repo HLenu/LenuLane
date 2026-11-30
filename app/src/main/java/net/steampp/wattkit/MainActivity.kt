@@ -8,7 +8,7 @@ import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
-import androidx.activity.ComponentActivity
+import androidx.fragment.app.FragmentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -50,7 +50,7 @@ import net.steampp.wattkit.ui.screens.HomeScreen
 import net.steampp.wattkit.ui.screens.SettingsScreen
 import net.steampp.wattkit.vpn.WattVpnService
 
-class MainActivity : ComponentActivity() {
+class MainActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         // iOS Default Light Mode: white background with dark status bar icons

@@ -25,12 +25,16 @@ import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.biometric.BiometricManager
+import androidx.biometric.BiometricPrompt
+import androidx.fragment.app.FragmentActivity
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.core.content.ContextCompat
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -55,6 +59,59 @@ fun AuthenticatorScreen() {
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
     val storage = remember { AccountStorage.get(context) }
+    val preferences = remember { context.getSharedPreferences("wattkit_preferences", Context.MODE_PRIVATE) }
+    val biometricAvailable = remember(context) {
+        BiometricManager.from(context).canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG) ==
+            BiometricManager.BIOMETRIC_SUCCESS
+    }
+    val biometricActivity = context as? FragmentActivity
+    var requireBiometricUnlock by remember {
+        mutableStateOf(preferences.getBoolean("require_biometric_unlock", false))
+    }
+    var biometricUnlocked by remember { mutableStateOf(!requireBiometricUnlock) }
+    var biometricAttempt by remember { mutableIntStateOf(0) }
+    var biometricError by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(requireBiometricUnlock, biometricActivity, biometricAttempt) {
+        if (!requireBiometricUnlock) {
+            biometricUnlocked = true
+            biometricError = null
+            return@LaunchedEffect
+        }
+
+        biometricUnlocked = false
+        val activity = biometricActivity
+        if (!biometricAvailable || activity == null) {
+            biometricError = "设备没有可用的强生物识别能力"
+            return@LaunchedEffect
+        }
+
+        val prompt = BiometricPrompt(
+            activity,
+            ContextCompat.getMainExecutor(activity),
+            object : BiometricPrompt.AuthenticationCallback() {
+                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                    biometricUnlocked = true
+                    biometricError = null
+                }
+
+                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                    biometricError = errString.toString()
+                }
+
+                override fun onAuthenticationFailed() {
+                    biometricError = "未识别，请重试"
+                }
+            }
+        )
+        val promptInfo = BiometricPrompt.PromptInfo.Builder()
+            .setTitle("解锁 LenuLane 令牌")
+            .setSubtitle("验证身份后查看 Steam Guard 验证码")
+            .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+            .setNegativeButtonText("取消")
+            .build()
+        prompt.authenticate(promptInfo)
+    }
 
     DisposableEffect(context) {
         val window = (context as? Activity)?.window
@@ -190,6 +247,36 @@ fun AuthenticatorScreen() {
             progress = SteamTotp.getProgress()
             delay(1000)
         }
+    }
+
+    if (requireBiometricUnlock && !biometricUnlocked) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(28.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center
+        ) {
+            Icon(
+                imageVector = Icons.Default.Fingerprint,
+                contentDescription = null,
+                tint = CupertinoColors.brandPrimary,
+                modifier = Modifier.size(52.dp)
+            )
+            Spacer(modifier = Modifier.height(16.dp))
+            Text("令牌库已锁定", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = CupertinoColors.label)
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                biometricError ?: "请完成生物识别验证",
+                color = CupertinoColors.secondaryLabel,
+                fontSize = 13.sp
+            )
+            Spacer(modifier = Modifier.height(20.dp))
+            Button(onClick = { biometricAttempt++ }, enabled = biometricAvailable) {
+                Text("重新验证")
+            }
+        }
+        return
     }
 
     val activeAccount = accounts.getOrNull(selectedIndex) ?: accounts.firstOrNull()
@@ -746,6 +833,28 @@ fun AuthenticatorScreen() {
                 title = "管理与导入",
                 footer = "LenuLane 令牌遵循 Steam Guard RFC-6238 规范，经 Android Keystore AES-256-GCM 加密落盘，且时钟校准独立于加速开关运行。"
             ) {
+                CupertinoCell(
+                    title = "进入令牌页时需要生物识别",
+                    subtitle = if (biometricAvailable) "每次重新进入令牌页时验证身份" else "此设备未设置可用的强生物识别",
+                    icon = Icons.Default.Fingerprint,
+                    iconBackgroundColor = CupertinoColors.systemIndigo,
+                    trailingContent = {
+                        Switch(
+                            checked = requireBiometricUnlock,
+                            onCheckedChange = { enabled ->
+                                if (enabled && !biometricAvailable) {
+                                    Toast.makeText(context, "请先在系统设置中录入生物识别", Toast.LENGTH_LONG).show()
+                                } else {
+                                    requireBiometricUnlock = enabled
+                                    biometricUnlocked = !enabled
+                                    biometricError = null
+                                    preferences.edit().putBoolean("require_biometric_unlock", enabled).apply()
+                                }
+                            },
+                            enabled = biometricAvailable
+                        )
+                    }
+                )
                 CupertinoCell(
                     title = "从文件导入 .maFile / 加密备份",
                     subtitle = "选择 Steam maFile 或 LenuLane .llbackup 文件",
