@@ -53,7 +53,16 @@ fun SettingsScreen() {
     var urlReport by remember { mutableStateOf<UrlDiagnosticReport?>(null) }
     var showApplyModeDialog by remember { mutableStateOf(false) }
     val recentConnections by TrafficTelemetry.recentConnections.collectAsStateWithLifecycle()
+    val requestedDiagnosticHost by NetworkDiagnostics.requestedDiagnosticHost.collectAsStateWithLifecycle()
     val targets = remember { NetworkDiagnostics.defaultTargets }
+
+    LaunchedEffect(requestedDiagnosticHost) {
+        requestedDiagnosticHost?.let { host ->
+            urlInput = host
+            urlReport = null
+            NetworkDiagnostics.consumeRequestedUrlDiagnosis(host)
+        }
+    }
     val timeFormatter = remember { SimpleDateFormat("HH:mm:ss", Locale.US) }
 
     fun requestPinnedShortcut(id: String, shortLabel: String, longLabel: String, tab: Int) {

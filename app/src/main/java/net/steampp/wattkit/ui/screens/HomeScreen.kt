@@ -46,6 +46,7 @@ import net.steampp.wattkit.R
 import net.steampp.wattkit.proxy.AppSplitMode
 import net.steampp.wattkit.proxy.DnsPollutionAlert
 import net.steampp.wattkit.proxy.DnsPollutionRadar
+import net.steampp.wattkit.proxy.NetworkDiagnostics
 import net.steampp.wattkit.proxy.RoutingMode
 import net.steampp.wattkit.proxy.RuleCategory
 import net.steampp.wattkit.proxy.RuleManager
@@ -433,6 +434,14 @@ fun HomeScreen(
                                 ) {
                                     TextButton(onClick = { DnsPollutionRadar.dismiss(alert.host) }) {
                                         Text("忽略", color = CupertinoColors.secondaryLabel)
+                                    }
+                                    TextButton(
+                                        onClick = {
+                                            NetworkDiagnostics.requestUrlDiagnosis(alert.host)
+                                            onNavigateToTab(3)
+                                        }
+                                    ) {
+                                        Text("诊断", color = CupertinoColors.systemBlue)
                                     }
                                     TextButton(onClick = { addDnsSuggestionRule(alert) }) {
                                         Text("加入加速", color = CupertinoColors.brandPrimary, fontWeight = FontWeight.Bold)

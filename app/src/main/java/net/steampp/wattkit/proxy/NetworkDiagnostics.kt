@@ -5,6 +5,8 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody
@@ -79,6 +81,20 @@ data class UrlDiagnosticReport(
  * HostnameVerifier or TrustManager bypasses.
  */
 object NetworkDiagnostics {
+    private val _requestedDiagnosticHost = MutableStateFlow<String?>(null)
+    val requestedDiagnosticHost = _requestedDiagnosticHost.asStateFlow()
+
+    fun requestUrlDiagnosis(hostname: String) {
+        val host = hostname.lowercase().trim().trimEnd('.')
+        if (host.isNotBlank()) _requestedDiagnosticHost.value = host
+    }
+
+    fun consumeRequestedUrlDiagnosis(hostname: String) {
+        if (_requestedDiagnosticHost.value == hostname) {
+            _requestedDiagnosticHost.value = null
+        }
+    }
+
     private val sharedBaseClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
             .followRedirects(false)
