@@ -132,6 +132,12 @@ object DnsPollutionRadar {
         }
     }
 
+    fun pruneExpired() {
+        synchronized(lock) {
+            pruneLocked(System.currentTimeMillis())
+        }
+    }
+
     fun dismiss(hostname: String) {
         val host = hostname.lowercase().trim().trimEnd('.')
         synchronized(lock) {
@@ -151,7 +157,7 @@ object DnsPollutionRadar {
 
     private fun isCoveredByConfiguredRule(host: String): Boolean =
         RuleManager.snapshotRules().any { rule ->
-            rule.domains.any { rawPattern ->
+            rule.isEnabled && rule.domains.any { rawPattern ->
                 val pattern = rawPattern.lowercase().trim().trimEnd('.').removePrefix("*.")
                 pattern.isNotEmpty() && (host == pattern || host.endsWith(".$pattern"))
             }
