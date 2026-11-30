@@ -195,8 +195,10 @@ class AccountStorage private constructor(context: Context) {
     }
 
     @Synchronized
-    fun exportAccountsJson(): String {
+    fun exportEncryptedBackup(passphrase: CharArray): ByteArray? {
         val current = readAccounts()
+        if (lastReadDecryptFailed || current.isEmpty()) return null
+
         val arr = JSONArray()
         for (acc in current) {
             arr.put(JSONObject().apply {
@@ -206,7 +208,40 @@ class AccountStorage private constructor(context: Context) {
                 put("identity_secret", acc.identitySecret)
             })
         }
-        return arr.toString(2)
+        val plain = arr.toString().toByteArray(Charsets.UTF_8)
+        return try {
+            PortableBackupCrypto.encrypt(plain, passphrase)
+        } finally {
+            plain.fill(0)
+        }
+    }
+
+    @Synchronized
+    fun importEncryptedBackup(blob: ByteArray, passphrase: CharArray): Int {
+        val plain = PortableBackupCrypto.decrypt(blob, passphrase) ?: return 0
+        val incoming = try {
+            parseAccounts(String(plain, Charsets.UTF_8))
+        } finally {
+            plain.fill(0)
+        } ?: return 0
+
+        val validAccounts = incoming.filter {
+            it.accountName.isNotBlank() && SteamTotp.isValidBase64Secret(it.sharedSecret)
+        }
+        if (validAccounts.isEmpty()) return 0
+
+        val current = readAccounts().toMutableList()
+        if (lastReadDecryptFailed) {
+            Log.e(TAG, "Refusing to import encrypted backup while local vault cannot be decrypted")
+            return 0
+        }
+
+        for (account in validAccounts) {
+            current.removeAll { it.accountName.equals(account.accountName, ignoreCase = true) }
+            current.add(account)
+        }
+        saveAccounts(current)
+        return validAccounts.size
     }
 
     @Synchronized
