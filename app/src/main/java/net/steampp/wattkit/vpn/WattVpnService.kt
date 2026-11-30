@@ -29,6 +29,7 @@ import net.steampp.wattkit.proxy.DoHResolver
 import net.steampp.wattkit.proxy.LocalProxyServer
 import net.steampp.wattkit.proxy.RoutingMode
 import net.steampp.wattkit.proxy.RuleManager
+import net.steampp.wattkit.proxy.TrafficTelemetry
 import androidx.core.app.NotificationCompat
 import java.net.Inet4Address
 import java.util.Locale
@@ -51,16 +52,24 @@ class WattVpnService : VpnService() {
 
     private val serviceScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private var trafficJob: Job? = null
+    @Volatile private var startedBySystem = false
+    @Volatile private var foregroundStarted = false
+    @Volatile private var failureReason = ""
 
     companion object {
         const val ACTION_START = "net.steampp.wattkit.vpn.START"
         const val ACTION_STOP = "net.steampp.wattkit.vpn.STOP"
         const val ACTION_RESTART = "net.steampp.wattkit.vpn.RESTART"
+        const val EXTRA_APP_REQUEST = "net.steampp.wattkit.vpn.extra.APP_REQUEST"
         private const val NOTIFICATION_ID = 1001
         private const val CHANNEL_ID = "wattkit_vpn_channel"
+        private const val STOP_REQUEST_CODE = 1002
 
         private val _isRunning = MutableStateFlow(false)
         val isRunning = _isRunning.asStateFlow()
+
+        private val _serviceStatus = MutableStateFlow("未启动")
+        val serviceStatus = _serviceStatus.asStateFlow()
 
         private val _startTime = MutableStateFlow(0L)
         val startTime = _startTime.asStateFlow()
@@ -79,33 +88,53 @@ class WattVpnService : VpnService() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val appRequested = intent?.getBooleanExtra(EXTRA_APP_REQUEST, false) == true
         when (intent?.action) {
-            ACTION_START -> startVpn()
-            ACTION_STOP -> stopVpn(stopService = true)
+            ACTION_START -> {
+                startedBySystem = !appRequested
+                startVpn()
+            }
+            ACTION_STOP -> {
+                startedBySystem = false
+                stopVpn(stopService = true)
+            }
             ACTION_RESTART -> {
-                if (_isRunning.value) {
-                    stopVpn(stopService = false)
+                startedBySystem = false
+                if (_isRunning.value) stopVpn(stopService = false)
+                startVpn()
+            }
+            else -> {
+                // Android starts an unmarked VpnService instance for Always-on VPN.
+                // App-originated starts carry EXTRA_APP_REQUEST so they can be distinguished.
+                startedBySystem = !appRequested
+                if (startedBySystem) {
                     startVpn()
+                } else {
+                    Log.w(tag, "Ignoring unrecognized app-originated service action: ${intent?.action}")
                 }
             }
         }
-        return START_NOT_STICKY
+        return START_STICKY
     }
 
     private fun startVpn() {
         synchronized(lifecycleLock) {
             if (_isRunning.value) return
             val mode = RuleManager.routingMode.value
-            Log.i(tag, "Starting WattKit VPN Service (mode=$mode)...")
+            failureReason = ""
+            _serviceStatus.value = "正在启动"
+            Log.i(tag, "Starting WattKit VPN Service (mode=$mode, systemManaged=$startedBySystem)...")
 
             try {
                 createNotificationChannel()
-                val notification = createNotification(mode)
+                val notification = createNotification()
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                     startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
                 } else {
                     startForeground(NOTIFICATION_ID, notification)
                 }
+                foregroundStarted = true
+                updateNotification()
 
                 // Bind DoH resolver protection callbacks so HTTPS DoH queries bypass tun0
                 DoHResolver.setVpnProtectCallbacks(
@@ -125,11 +154,11 @@ class WattVpnService : VpnService() {
                 registerPhysicalNetworkCallback(dnsEngine)
 
                 // 3. Configure and establish TUN interface (10.0.0.1 virtual DNS)
+                _serviceStatus.value = "正在建立隧道"
+                updateNotification()
                 vpnInterface = configureAndEstablishTun(mode)
                 if (vpnInterface == null) {
-                    Log.e(tag, "Failed to establish VPN interface")
-                    stopVpn(stopService = true)
-                    return
+                    throw IllegalStateException("系统未授权或无法建立 VPN 隧道")
                 }
 
                 // 4. Start in-process pure-Kotlin TUN packet engine
@@ -148,11 +177,21 @@ class WattVpnService : VpnService() {
 
                 _startTime.value = System.currentTimeMillis()
                 _isRunning.value = true
+                _serviceStatus.value = "运行中"
                 startTrafficMonitor()
+                updateNotification()
                 Log.i(tag, "WattKit VPN started cleanly with in-process TunPacketEngine ($mode)")
             } catch (e: Exception) {
                 Log.e(tag, "Failed to start VPN", e)
-                stopVpn(stopService = true)
+                stopVpn(stopService = false)
+                failureReason = e.message?.take(120).orEmpty().ifBlank { e.javaClass.simpleName }
+                _serviceStatus.value = "启动失败"
+                updateNotification()
+                if (foregroundStarted) {
+                    stopForeground(STOP_FOREGROUND_DETACH)
+                    foregroundStarted = false
+                }
+                stopSelf()
             }
         }
     }
@@ -360,6 +399,9 @@ class WattVpnService : VpnService() {
     private fun stopVpn(stopService: Boolean) {
         synchronized(lifecycleLock) {
             Log.i(tag, "Stopping WattKit VPN Service...")
+            _serviceStatus.value = "正在停止"
+            if (foregroundStarted) updateNotification()
+
             _isRunning.value = false
             trafficJob?.cancel()
             trafficJob = null
@@ -385,8 +427,11 @@ class WattVpnService : VpnService() {
             try { vpnInterface?.close() } catch (_: Exception) {}
             vpnInterface = null
 
+            _serviceStatus.value = "未启动"
             if (stopService) {
-                stopForeground(STOP_FOREGROUND_REMOVE)
+                if (foregroundStarted) stopForeground(STOP_FOREGROUND_REMOVE)
+                foregroundStarted = false
+                failureReason = ""
                 stopSelf()
             }
         }
@@ -434,6 +479,7 @@ class WattVpnService : VpnService() {
                 _rxSpeed.value = formatSpeed(deltaRx)
                 _txSpeed.value = formatSpeed(deltaTx)
                 _dnsCacheHits.value = smartDnsEngine?.cacheHits?.get() ?: 0L
+                updateNotification()
 
                 prevUidRx = currUidRx
                 prevUidTx = currUidTx
@@ -467,20 +513,58 @@ class WattVpnService : VpnService() {
         }
     }
 
-    private fun createNotification(mode: RoutingMode): Notification {
-        val pendingIntent = PendingIntent.getActivity(
+    private fun createNotification(): Notification {
+        val status = _serviceStatus.value
+        val mode = RuleManager.routingMode.value
+        val openIntent = PendingIntent.getActivity(
             this,
             0,
-            Intent(this, MainActivity::class.java),
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            },
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
-        return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("LenuLane 双路径加速运行中")
-            .setContentText("${mode.displayName} · 启用 ${RuleManager.getEnabledCount()} 条规则")
+        val content = when (status) {
+            "正在启动" -> "正在初始化本地分流引擎…"
+            "正在建立隧道" -> "正在建立本地 VPN 隧道…"
+            "运行中" -> "${mode.displayName} · ↓ ${_rxSpeed.value} ↑ ${_txSpeed.value} · 命中 ${TrafficTelemetry.totalHits.value}"
+            "正在停止" -> "正在释放隧道和网络资源…"
+            "启动失败" -> failureReason.ifBlank { "VPN 启动失败，请打开应用查看详情" }
+            else -> "服务未运行"
+        }
+
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle("LenuLane · $status")
+            .setContentText(content)
+            .setSubText(if (startedBySystem) "由系统始终开启 VPN 管理" else "本地双路径加速")
             .setSmallIcon(R.drawable.ic_stat_lenulane)
-            .setContentIntent(pendingIntent)
-            .setOngoing(true)
-            .build()
+            .setContentIntent(openIntent)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setOnlyAlertOnce(true)
+            .setShowWhen(false)
+            .setOngoing(status != "启动失败")
+            .setAutoCancel(status == "启动失败")
+
+        // Android controls Always-on VPN lifecycle; do not offer a manual disconnect action
+        // for a service instance started by the system.
+        if (!startedBySystem && status != "启动失败") {
+            val stopIntent = PendingIntent.getService(
+                this,
+                STOP_REQUEST_CODE,
+                Intent(this, WattVpnService::class.java).apply { action = ACTION_STOP },
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+            builder.addAction(R.drawable.ic_stat_lenulane, "停止", stopIntent)
+        }
+        if (status == "启动失败") builder.setTimeoutAfter(15_000L)
+        return builder.build()
+    }
+
+    private fun updateNotification() {
+        if (!foregroundStarted) return
+        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        manager.notify(NOTIFICATION_ID, createNotification())
     }
 }

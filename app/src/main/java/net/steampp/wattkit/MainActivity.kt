@@ -1,8 +1,11 @@
 package net.steampp.wattkit
 
+import android.Manifest
 import android.app.Activity
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.VpnService
+import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -73,17 +76,44 @@ fun WattKitCupertinoApp() {
     var selectedTab by remember { mutableIntStateOf(0) }
     val isVpnRunning by WattVpnService.isRunning.collectAsStateWithLifecycle()
 
+    fun startVpnService() {
+        val intent = Intent(context, WattVpnService::class.java).apply {
+            action = WattVpnService.ACTION_START
+            putExtra(WattVpnService.EXTRA_APP_REQUEST, true)
+        }
+        ContextCompat.startForegroundService(context, intent)
+    }
+
     val vpnLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK) {
-            val intent = Intent(context, WattVpnService::class.java).apply {
-                action = WattVpnService.ACTION_START
-            }
-            ContextCompat.startForegroundService(context, intent)
+            startVpnService()
         } else {
             Toast.makeText(context, "VPN 授权已取消，加速未能启动", Toast.LENGTH_SHORT).show()
         }
+    }
+
+    fun beginVpnStart() {
+        val prepareIntent = VpnService.prepare(context)
+        if (prepareIntent != null) {
+            vpnLauncher.launch(prepareIntent)
+        } else {
+            startVpnService()
+        }
+    }
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (!granted) {
+            Toast.makeText(
+                context,
+                "通知权限未开启，VPN 仍可运行，但通知可能不会显示在通知栏",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+        beginVpnStart()
     }
 
     fun toggleVpn() {
@@ -92,16 +122,13 @@ fun WattKitCupertinoApp() {
                 action = WattVpnService.ACTION_STOP
             }
             context.startService(intent)
+        } else if (
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         } else {
-            val prepareIntent = VpnService.prepare(context)
-            if (prepareIntent != null) {
-                vpnLauncher.launch(prepareIntent)
-            } else {
-                val intent = Intent(context, WattVpnService::class.java).apply {
-                    action = WattVpnService.ACTION_START
-                }
-                ContextCompat.startForegroundService(context, intent)
-            }
+            beginVpnStart()
         }
     }
 
@@ -109,6 +136,7 @@ fun WattKitCupertinoApp() {
         if (isVpnRunning) {
             val intent = Intent(context, WattVpnService::class.java).apply {
                 action = WattVpnService.ACTION_RESTART
+                putExtra(WattVpnService.EXTRA_APP_REQUEST, true)
             }
             context.startService(intent)
         }
