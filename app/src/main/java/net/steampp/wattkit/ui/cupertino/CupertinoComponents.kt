@@ -56,14 +56,14 @@ fun CupertinoSwitch(
     )
 
     val thumbWidth by animateDpAsState(
-        targetValue = if (isPressed) 31.dp else 27.dp,
+        targetValue = if (isPressed) CupertinoTokens.Size.switchPressedThumb else CupertinoTokens.Size.switchThumb,
         animationSpec = spring(dampingRatio = 0.8f, stiffness = 500f),
         label = "thumb_width"
     )
 
     Box(
         modifier = modifier
-            .size(width = 51.dp, height = 31.dp)
+            .size(width = CupertinoTokens.Size.switchWidth, height = CupertinoTokens.Size.switchHeight)
             .clip(CircleShape)
             .background(trackColor)
             .clickable(
@@ -78,7 +78,7 @@ fun CupertinoSwitch(
         Box(
             modifier = Modifier
                 .offset(x = thumbOffset)
-                .size(width = thumbWidth, height = 27.dp)
+                .size(width = thumbWidth, height = CupertinoTokens.Size.switchThumb)
                 .shadow(elevation = 3.dp, shape = CircleShape)
                 .clip(CircleShape)
                 .background(Color.White)
@@ -95,7 +95,7 @@ fun CupertinoSection(
     title: String? = null,
     footer: String? = null,
     containerColor: Color = CupertinoColors.secondarySystemGroupedBackground,
-    cornerRadius: Dp = 12.dp,
+    cornerRadius: Dp = CupertinoTokens.Radius.large,
     content: @Composable ColumnScope.() -> Unit
 ) {
     Column(modifier = modifier.fillMaxWidth()) {
@@ -106,7 +106,7 @@ fun CupertinoSection(
                 fontWeight = FontWeight.Medium,
                 color = CupertinoColors.secondaryLabel,
                 letterSpacing = 0.5.sp,
-                modifier = Modifier.padding(start = 16.dp, bottom = 6.dp, top = 16.dp)
+                modifier = Modifier.padding(start = CupertinoTokens.Spacing.large, bottom = CupertinoTokens.Spacing.sectionHeaderBottom, top = CupertinoTokens.Spacing.large)
             )
         }
 
@@ -127,7 +127,7 @@ fun CupertinoSection(
                 fontSize = 12.sp,
                 color = CupertinoColors.tertiaryLabel,
                 lineHeight = 16.sp,
-                modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 8.dp)
+                modifier = Modifier.padding(start = CupertinoTokens.Spacing.large, end = CupertinoTokens.Spacing.large, top = CupertinoTokens.Spacing.sectionHeaderBottom, bottom = CupertinoTokens.Spacing.small)
             )
         }
     }
@@ -144,7 +144,7 @@ fun CupertinoCell(
     icon: ImageVector? = null,
     iconBackgroundColor: Color = CupertinoColors.systemBlue,
     showDivider: Boolean = true,
-    dividerIndent: Dp = if (icon != null) 58.dp else 16.dp,
+    dividerIndent: Dp = if (icon != null) CupertinoTokens.Spacing.dividerWithIcon else CupertinoTokens.Spacing.large,
     trailingContent: (@Composable () -> Unit)? = null,
     onClick: (() -> Unit)? = null
 ) {
@@ -156,14 +156,14 @@ fun CupertinoCell(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 11.dp),
+                .padding(horizontal = CupertinoTokens.Spacing.large, vertical = CupertinoTokens.Spacing.cellVertical),
             verticalAlignment = Alignment.CenterVertically
         ) {
             if (icon != null) {
                 Box(
                     modifier = Modifier
-                        .size(30.dp)
-                        .clip(RoundedCornerShape(7.dp))
+                        .size(CupertinoTokens.Size.iconContainer)
+                        .clip(RoundedCornerShape(CupertinoTokens.Radius.small))
                         .background(iconBackgroundColor),
                     contentAlignment = Alignment.Center
                 ) {
@@ -174,7 +174,7 @@ fun CupertinoCell(
                         modifier = Modifier.size(18.dp)
                     )
                 }
-                Spacer(modifier = Modifier.width(12.dp))
+                Spacer(modifier = Modifier.width(CupertinoTokens.Spacing.iconGap))
             }
 
             Column(modifier = Modifier.weight(1f)) {
@@ -185,7 +185,7 @@ fun CupertinoCell(
                     color = CupertinoColors.label
                 )
                 if (subtitle != null) {
-                    Spacer(modifier = Modifier.height(2.dp))
+                    Spacer(modifier = Modifier.height(CupertinoTokens.Spacing.subtitleGap))
                     Text(
                         text = subtitle,
                         fontSize = 12.sp,
@@ -196,7 +196,7 @@ fun CupertinoCell(
             }
 
             if (trailingContent != null) {
-                Spacer(modifier = Modifier.width(8.dp))
+                Spacer(modifier = Modifier.width(CupertinoTokens.Spacing.accessoryGap))
                 trailingContent()
             }
         }
@@ -227,10 +227,10 @@ fun CupertinoSearchField(
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .height(36.dp)
-            .clip(RoundedCornerShape(10.dp))
+            .height(CupertinoTokens.Size.searchFieldHeight)
+            .clip(RoundedCornerShape(CupertinoTokens.Radius.medium))
             .background(CupertinoColors.tertiarySystemFill)
-            .padding(horizontal = 10.dp),
+            .padding(horizontal = CupertinoTokens.Spacing.searchInset),
         contentAlignment = Alignment.CenterStart
     ) {
         Row(
@@ -302,17 +302,17 @@ fun CupertinoPageHeader(
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 8.dp)
+            .padding(horizontal = CupertinoTokens.Spacing.large, vertical = CupertinoTokens.Spacing.pageHeaderVertical)
     ) {
         Text(
             text = title,
-            fontSize = 32.sp,
+            fontSize = CupertinoTokens.Typography.pageTitle,
             fontWeight = FontWeight.Bold,
             color = CupertinoColors.label,
             letterSpacing = (-0.5).sp
         )
         if (subtitle != null) {
-            Spacer(modifier = Modifier.height(3.dp))
+            Spacer(modifier = Modifier.height(CupertinoTokens.Spacing.pageSubtitleGap))
             Text(
                 text = subtitle,
                 fontSize = 13.sp,
@@ -340,7 +340,7 @@ fun CupertinoFilterPill(
                 if (isSelected) CupertinoColors.brandPrimary else CupertinoColors.tertiarySystemFill
             )
             .clickable { onClick() }
-            .padding(horizontal = 14.dp, vertical = 7.dp),
+            .padding(horizontal = CupertinoTokens.Spacing.pillHorizontal, vertical = CupertinoTokens.Spacing.pillVertical),
         contentAlignment = Alignment.Center
     ) {
         Text(
