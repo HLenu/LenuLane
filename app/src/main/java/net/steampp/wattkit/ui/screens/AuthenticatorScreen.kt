@@ -968,36 +968,156 @@ fun AuthenticatorScreen() {
         )
     }
 
-    exportedBackupJson?.let { backupText ->
+    if (showExportPasswordDialog) {
         AlertDialog(
-            onDismissRequest = { exportedBackupJson = null },
-            containerColor = CupertinoColors.secondarySystemGroupedBackground,
-            title = {
-                Text(
-                    text = "账号备份 JSON (已复制)",
-                    fontSize = 17.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = CupertinoColors.label
-                )
+            onDismissRequest = {
+                showExportPasswordDialog = false
+                exportPassphrase = ""
+                confirmExportPassphrase = ""
             },
+            containerColor = CupertinoColors.secondarySystemGroupedBackground,
+            title = { Text("创建加密备份", fontWeight = FontWeight.Bold) },
             text = {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 260.dp)
-                        .verticalScroll(rememberScrollState())
-                ) {
+                Column {
                     Text(
-                        text = backupText,
-                        fontSize = 11.sp,
-                        fontFamily = FontFamily.Monospace,
-                        color = CupertinoColors.label
+                        "设置至少 10 位备份口令。恢复备份时需要在另一台设备输入同一口令；LenuLane 不会保存或上传口令。",
+                        color = CupertinoColors.secondaryLabel,
+                        fontSize = 13.sp
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    OutlinedTextField(
+                        value = exportPassphrase,
+                        onValueChange = { exportPassphrase = it },
+                        label = { Text("备份口令") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password)
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = confirmExportPassphrase,
+                        onValueChange = { confirmExportPassphrase = it },
+                        label = { Text("再次输入口令") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password)
                     )
                 }
             },
             confirmButton = {
-                TextButton(onClick = { exportedBackupJson = null }) {
-                    Text("关闭", color = CupertinoColors.brandPrimary, fontWeight = FontWeight.Bold)
+                TextButton(
+                    onClick = {
+                        when {
+                            exportPassphrase.length < 10 ->
+                                Toast.makeText(context, "备份口令至少需要 10 位", Toast.LENGTH_SHORT).show()
+                            exportPassphrase != confirmExportPassphrase ->
+                                Toast.makeText(context, "两次输入的口令不一致", Toast.LENGTH_SHORT).show()
+                            else -> {
+                                val password = exportPassphrase.toCharArray()
+                                coroutineScope.launch {
+                                    val backup = withContext(Dispatchers.IO) {
+                                        storage.exportEncryptedBackup(password)
+                                    }
+                                    password.fill(0.toChar())
+                                    exportPassphrase = ""
+                                    confirmExportPassphrase = ""
+                                    showExportPasswordDialog = false
+                                    if (backup == null) {
+                                        Toast.makeText(context, "令牌库不可读取或没有可导出的账号", Toast.LENGTH_LONG).show()
+                                    } else {
+                                        pendingExportBytes = backup
+                                        exportDocumentLauncher.launch("LenuLane-backup.llbackup")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                ) {
+                    Text("生成文件", color = CupertinoColors.brandPrimary, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        showExportPasswordDialog = false
+                        exportPassphrase = ""
+                        confirmExportPassphrase = ""
+                    }
+                ) {
+                    Text("取消", color = CupertinoColors.secondaryLabel)
+                }
+            }
+        )
+    }
+
+    if (showImportPasswordDialog) {
+        AlertDialog(
+            onDismissRequest = {
+                showImportPasswordDialog = false
+                importPassphrase = ""
+                pendingImportBytes?.fill(0)
+                pendingImportBytes = null
+            },
+            containerColor = CupertinoColors.secondarySystemGroupedBackground,
+            title = { Text("解锁加密备份", fontWeight = FontWeight.Bold) },
+            text = {
+                Column {
+                    Text(
+                        "输入创建备份时设置的口令。导入会按账号名称合并，同名账号将被备份中的数据替换。",
+                        color = CupertinoColors.secondaryLabel,
+                        fontSize = 13.sp
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    OutlinedTextField(
+                        value = importPassphrase,
+                        onValueChange = { importPassphrase = it },
+                        label = { Text("备份口令") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password)
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val bytes = pendingImportBytes
+                        if (bytes != null) {
+                            val password = importPassphrase.toCharArray()
+                            coroutineScope.launch {
+                                val imported = withContext(Dispatchers.IO) {
+                                    storage.importEncryptedBackup(bytes, password)
+                                }
+                                password.fill(0.toChar())
+                                bytes.fill(0)
+                                pendingImportBytes = null
+                                importPassphrase = ""
+                                showImportPasswordDialog = false
+                                hasDecryptError = storage.hasDecryptionError()
+                                if (imported > 0) {
+                                    accounts = withContext(Dispatchers.IO) { storage.getAccounts() }
+                                    selectedIndex = (accounts.size - 1).coerceAtLeast(0)
+                                    Toast.makeText(context, "已恢复 $imported 个令牌账号", Toast.LENGTH_SHORT).show()
+                                } else {
+                                    Toast.makeText(context, "口令错误、备份损坏或本地令牌库不可写入", Toast.LENGTH_LONG).show()
+                                }
+                            }
+                        }
+                    }
+                ) {
+                    Text("解密并导入", color = CupertinoColors.brandPrimary, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        showImportPasswordDialog = false
+                        importPassphrase = ""
+                        pendingImportBytes?.fill(0)
+                        pendingImportBytes = null
+                    }
+                ) {
+                    Text("取消", color = CupertinoColors.secondaryLabel)
                 }
             }
         )
