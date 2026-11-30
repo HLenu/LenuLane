@@ -1,7 +1,11 @@
 package net.steampp.wattkit.ui.screens
 
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -68,6 +72,18 @@ fun HomeScreen(
     val totalHits by TrafficTelemetry.totalHits.collectAsStateWithLifecycle()
     val activeConns by TrafficTelemetry.activeConnectionCount.collectAsStateWithLifecycle()
     val recentConnections by TrafficTelemetry.recentConnections.collectAsStateWithLifecycle()
+    val acceleratedRecent = remember(recentConnections) {
+        recentConnections.filter { it.strategyBadge != "直连" }
+    }
+    val directRecent = remember(recentConnections) {
+        recentConnections.filter { it.strategyBadge == "直连" }
+    }
+    val acceleratedRecentBytes = remember(acceleratedRecent) {
+        acceleratedRecent.sumOf { it.rxBytes + it.txBytes }
+    }
+    val directRecentBytes = remember(directRecent) {
+        directRecent.sumOf { it.rxBytes + it.txBytes }
+    }
     val enabledRuleCount by remember { derivedStateOf { RuleManager.allRules.count { it.isEnabled } } }
     val totalRuleCount by remember { derivedStateOf { RuleManager.allRules.size } }
     val appScopeLabel = remember(appSplitMode, selectedAppPackages.size) {
@@ -252,75 +268,19 @@ fun HomeScreen(
 
                     Spacer(modifier = Modifier.height(14.dp))
 
-                    // Dual-Lane Visual Status Strip
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = Color(0xFFF3F6FC),
-                        border = BorderStroke(0.5.dp, CupertinoColors.cardBorder),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .weight(if (routingMode == RoutingMode.SMART_SPLIT) 0.52f else 1f)
-                                        .height(5.dp)
-                                        .clip(CircleShape)
-                                        .background(CupertinoColors.brandPrimary)
-                                )
-                                if (routingMode == RoutingMode.SMART_SPLIT) {
-                                    Spacer(modifier = Modifier.width(4.dp))
-                                    Box(
-                                        modifier = Modifier
-                                            .weight(0.48f)
-                                            .height(5.dp)
-                                            .clip(CircleShape)
-                                            .background(CupertinoColors.brandSecondary)
-                                    )
-                                }
-                            }
-                            Spacer(modifier = Modifier.height(7.dp))
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(6.dp)
-                                            .clip(CircleShape)
-                                            .background(CupertinoColors.brandPrimary)
-                                    )
-                                    Spacer(modifier = Modifier.width(5.dp))
-                                    Text(
-                                        text = "加速轨 · $enabledRuleCount 组 · ${dohProvider.displayName.substringBefore(" ")}",
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        color = CupertinoColors.brandOnContainer
-                                    )
-                                }
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(6.dp)
-                                            .clip(CircleShape)
-                                            .background(CupertinoColors.brandSecondary)
-                                    )
-                                    Spacer(modifier = Modifier.width(5.dp))
-                                    Text(
-                                        text = if (routingMode == RoutingMode.SMART_SPLIT) "直连轨 · $appScopeLabel" else "全局隧道 · $appScopeLabel",
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        color = CupertinoColors.secondaryLabel
-                                    )
-                                }
-                            }
-                        }
-                    }
+                    // Lane Flow: recent connection distribution and live active connections.
+                    LaneFlowCard(
+                        isVpnRunning = isVpnRunning,
+                        acceleratedCount = acceleratedRecent.size,
+                        directCount = directRecent.size,
+                        acceleratedActive = acceleratedRecent.count { it.status == "ACTIVE" },
+                        directActive = directRecent.count { it.status == "ACTIVE" },
+                        acceleratedBytes = acceleratedRecentBytes,
+                        directBytes = directRecentBytes,
+                        totalRecent = recentConnections.size,
+                        acceleratedLabel = "${dohProvider.displayName.substringBefore(" ")} · $enabledRuleCount 组规则",
+                        directLabel = if (routingMode == RoutingMode.SMART_SPLIT) appScopeLabel else "全局 TUN 下的未命中流量"
+                    )
 
                     Spacer(modifier = Modifier.height(16.dp))
 
@@ -643,6 +603,192 @@ fun HomeScreen(
             Spacer(modifier = Modifier.height(120.dp))
         }
     }
+}
+
+
+@Composable
+private fun LaneFlowCard(
+    isVpnRunning: Boolean,
+    acceleratedCount: Int,
+    directCount: Int,
+    acceleratedActive: Int,
+    directActive: Int,
+    acceleratedBytes: Long,
+    directBytes: Long,
+    totalRecent: Int,
+    acceleratedLabel: String,
+    directLabel: String
+) {
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = Color(0xFFF3F6FC),
+        border = BorderStroke(0.5.dp, CupertinoColors.cardBorder),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    "LANE FLOW",
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 1.2.sp,
+                    color = CupertinoColors.secondaryLabel
+                )
+                Text(
+                    "最近 ${totalRecent.coerceAtMost(60)} 条连接",
+                    fontSize = 10.sp,
+                    color = CupertinoColors.secondaryLabel
+                )
+            }
+            Spacer(modifier = Modifier.height(12.dp))
+            LaneFlowTrack(
+                label = "加速轨",
+                detail = acceleratedLabel,
+                recentCount = acceleratedCount,
+                activeCount = acceleratedActive,
+                totalRecent = totalRecent,
+                recentBytes = acceleratedBytes,
+                isVpnRunning = isVpnRunning,
+                color = CupertinoColors.brandPrimary
+            )
+            Spacer(modifier = Modifier.height(12.dp))
+            LaneFlowTrack(
+                label = "直连轨",
+                detail = directLabel,
+                recentCount = directCount,
+                activeCount = directActive,
+                totalRecent = totalRecent,
+                recentBytes = directBytes,
+                isVpnRunning = isVpnRunning,
+                color = CupertinoColors.brandSecondary
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                "条形长度表示最近连接条数占比，不代表流量字节占比；字节数来自最近连接日志。",
+                fontSize = 10.sp,
+                color = CupertinoColors.secondaryLabel,
+                lineHeight = 14.sp
+            )
+        }
+    }
+}
+
+@Composable
+private fun LaneFlowTrack(
+    label: String,
+    detail: String,
+    recentCount: Int,
+    activeCount: Int,
+    totalRecent: Int,
+    recentBytes: Long,
+    isVpnRunning: Boolean,
+    color: Color
+) {
+    val targetFraction = if (totalRecent > 0) {
+        (recentCount.toFloat() / totalRecent.toFloat()).coerceIn(0f, 1f)
+    } else {
+        0f
+    }
+    val fraction by animateFloatAsState(
+        targetValue = targetFraction,
+        animationSpec = spring(dampingRatio = 0.9f, stiffness = 260f),
+        label = "lane_fraction"
+    )
+
+    Column {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(color)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(label, fontSize = 13.sp, fontWeight = FontWeight.Bold, color = CupertinoColors.label)
+                Spacer(modifier = Modifier.width(7.dp))
+                Text(detail, fontSize = 10.sp, color = CupertinoColors.secondaryLabel, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            Text(
+                "$recentCount",
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Bold,
+                fontFamily = FontFamily.Monospace,
+                color = color
+            )
+        }
+        Spacer(modifier = Modifier.height(6.dp))
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(10.dp)
+                .clip(CircleShape)
+                .background(CupertinoColors.systemGroupedBackground)
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxHeight()
+                    .fillMaxWidth(fraction)
+                    .clip(CircleShape)
+                    .background(color.copy(alpha = 0.22f))
+            )
+            if (isVpnRunning && activeCount > 0) {
+                val transition = rememberInfiniteTransition(label = "lane_live_flow")
+                val phase by transition.animateFloat(
+                    initialValue = 0f,
+                    targetValue = 1f,
+                    animationSpec = infiniteRepeatable(
+                        animation = tween(durationMillis = 1800, easing = LinearEasing)
+                    ),
+                    label = "lane_live_phase"
+                )
+                val dotCount = activeCount.coerceAtMost(3)
+                repeat(dotCount) { index ->
+                    val position = (phase + index.toFloat() / dotCount.toFloat()) % 1f
+                    Box(
+                        modifier = Modifier
+                            .offset(x = (maxWidth - 6.dp) * position)
+                            .size(6.dp)
+                            .align(Alignment.CenterStart)
+                            .background(color, CircleShape)
+                    )
+                }
+            }
+        }
+        Spacer(modifier = Modifier.height(5.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                "$activeCount 活跃 · 最近 $recentCount 条",
+                fontSize = 10.sp,
+                color = CupertinoColors.secondaryLabel
+            )
+            Text(
+                formatLaneBytes(recentBytes),
+                fontSize = 10.sp,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Medium,
+                color = CupertinoColors.secondaryLabel
+            )
+        }
+    }
+}
+
+private fun formatLaneBytes(bytes: Long): String = when {
+    bytes < 1024L -> "$bytes B"
+    bytes < 1024L * 1024L -> String.format("%.1f KB", bytes / 1024.0)
+    bytes < 1024L * 1024L * 1024L -> String.format("%.1f MB", bytes / (1024.0 * 1024.0))
+    else -> String.format("%.2f GB", bytes / (1024.0 * 1024.0 * 1024.0))
 }
 
 @Composable
