@@ -56,6 +56,30 @@ fun SettingsScreen() {
     val targets = remember { NetworkDiagnostics.defaultTargets }
     val timeFormatter = remember { SimpleDateFormat("HH:mm:ss", Locale.US) }
 
+    fun requestPinnedShortcut(id: String, shortLabel: String, longLabel: String, tab: Int) {
+        if (!androidx.core.content.pm.ShortcutManagerCompat.isRequestPinShortcutSupported(context)) {
+            Toast.makeText(context, "当前桌面不支持固定快捷方式", Toast.LENGTH_LONG).show()
+            return
+        }
+        val shortcut = androidx.core.content.pm.ShortcutInfoCompat.Builder(context, id)
+            .setShortLabel(shortLabel)
+            .setLongLabel(longLabel)
+            .setIcon(androidx.core.graphics.drawable.IconCompat.createWithResource(context, net.steampp.wattkit.R.drawable.ic_stat_lenulane))
+            .setIntent(
+                android.content.Intent(context, net.steampp.wattkit.MainActivity::class.java).apply {
+                    action = android.content.Intent.ACTION_VIEW
+                    putExtra(net.steampp.wattkit.MainActivity.EXTRA_INITIAL_TAB, tab)
+                }
+            )
+            .build()
+        val accepted = androidx.core.content.pm.ShortcutManagerCompat.requestPinShortcut(context, shortcut, null)
+        Toast.makeText(
+            context,
+            if (accepted) "已向桌面发送快捷方式固定请求" else "桌面未接受快捷方式请求",
+            Toast.LENGTH_LONG
+        ).show()
+    }
+
     fun runDiagnostics() {
         if (isPinging) return
         isPinging = true
@@ -436,7 +460,40 @@ fun SettingsScreen() {
             Spacer(modifier = Modifier.height(16.dp))
         }
 
-        // Section 3: System Tools (Real /system/etc/hosts inspector)
+
+        // Section: System control surface and launcher shortcuts
+        item {
+            CupertinoSection(
+                title = "系统控制",
+                footer = "固定到桌面后可直达加速、Steam Guard 令牌或网络诊断；快捷设置磁贴可直接启动/停止 VPN。"
+            ) {
+                CupertinoCell(
+                    title = "创建加速桌面快捷方式",
+                    subtitle = "固定后直接打开加速控制",
+                    icon = Icons.Default.Bolt,
+                    iconBackgroundColor = CupertinoColors.brandPrimary,
+                    onClick = { requestPinnedShortcut(context, "acceleration", "加速", "打开 LenuLane 加速控制", 1) }
+                )
+                CupertinoCell(
+                    title = "创建令牌桌面快捷方式",
+                    subtitle = "固定后直接打开 Steam Guard",
+                    icon = Icons.Default.Shield,
+                    iconBackgroundColor = CupertinoColors.systemOrange,
+                    onClick = { requestPinnedShortcut(context, "authenticator", "令牌", "打开 Steam Guard 令牌", 2) }
+                )
+                CupertinoCell(
+                    title = "创建诊断桌面快捷方式",
+                    subtitle = "固定后直接打开网络诊断",
+                    icon = Icons.Default.Search,
+                    iconBackgroundColor = CupertinoColors.systemTeal,
+                    showDivider = false,
+                    onClick = { requestPinnedShortcut(context, "diagnostics", "诊断", "打开网络诊断工具", 3) }
+                )
+            }
+            Spacer(modifier = Modifier.height(16.dp))
+        }
+
+        // Section 4: System Tools (Real /system/etc/hosts inspector)
         item {
             CupertinoSection(
                 title = "实用工具箱",

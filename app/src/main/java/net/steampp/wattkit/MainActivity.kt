@@ -51,8 +51,20 @@ import net.steampp.wattkit.ui.screens.SettingsScreen
 import net.steampp.wattkit.vpn.WattVpnService
 
 class MainActivity : FragmentActivity() {
+    companion object {
+        const val EXTRA_INITIAL_TAB = "net.steampp.wattkit.extra.INITIAL_TAB"
+    }
+
+    private val selectedTabState = mutableIntStateOf(0)
+
+    private fun Intent.readInitialTab(defaultTab: Int): Int {
+        val stringValue = getStringExtra(EXTRA_INITIAL_TAB)?.toIntOrNull()
+        return (stringValue ?: getIntExtra(EXTRA_INITIAL_TAB, defaultTab)).coerceIn(0, 3)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        selectedTabState.intValue = intent.readInitialTab(0)
         // iOS Default Light Mode: white background with dark status bar icons
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.light(
@@ -65,15 +77,21 @@ class MainActivity : FragmentActivity() {
             )
         )
         setContent {
-            WattKitCupertinoApp()
+            WattKitCupertinoApp(selectedTabState)
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        selectedTabState.intValue = intent.readInitialTab(selectedTabState.intValue)
     }
 }
 
 @Composable
-fun WattKitCupertinoApp() {
+fun WattKitCupertinoApp(selectedTabState: MutableIntState) {
     val context = LocalContext.current
-    var selectedTab by remember { mutableIntStateOf(0) }
+    var selectedTab by selectedTabState
     val isVpnRunning by WattVpnService.isRunning.collectAsStateWithLifecycle()
     val isSystemManaged by WattVpnService.isSystemManaged.collectAsStateWithLifecycle()
 
