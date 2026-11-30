@@ -62,8 +62,16 @@ fun AuthenticatorScreen() {
     val coroutineScope = rememberCoroutineScope()
     val storage = remember { AccountStorage.get(context) }
     val preferences = remember { context.getSharedPreferences("wattkit_preferences", Context.MODE_PRIVATE) }
-    val biometricAvailable = remember(context) {
-        BiometricManager.from(context).canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG) ==
+    val biometricAuthenticators = remember(context) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            BiometricManager.Authenticators.BIOMETRIC_STRONG or
+                BiometricManager.Authenticators.DEVICE_CREDENTIAL
+        } else {
+            BiometricManager.Authenticators.BIOMETRIC_STRONG
+        }
+    }
+    val biometricAvailable = remember(context, biometricAuthenticators) {
+        BiometricManager.from(context).canAuthenticate(biometricAuthenticators) ==
             BiometricManager.BIOMETRIC_SUCCESS
     }
     val biometricActivity = context as? FragmentActivity
@@ -106,12 +114,14 @@ fun AuthenticatorScreen() {
                 }
             }
         )
-        val promptInfo = BiometricPrompt.PromptInfo.Builder()
+        val promptBuilder = BiometricPrompt.PromptInfo.Builder()
             .setTitle("解锁 LenuLane 令牌")
             .setSubtitle("验证身份后查看 Steam Guard 验证码")
-            .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
-            .setNegativeButtonText("取消")
-            .build()
+            .setAllowedAuthenticators(biometricAuthenticators)
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            promptBuilder.setNegativeButtonText("取消")
+        }
+        val promptInfo = promptBuilder.build()
         prompt.authenticate(promptInfo)
     }
 
@@ -294,20 +304,25 @@ fun AuthenticatorScreen() {
     fun copySensitiveText(label: String, value: String, successMessage: String) {
         val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         val clip = ClipData.newPlainText(label, value)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            clip.description.extras = PersistableBundle().apply {
+        val clipboardToken = UUID.randomUUID().toString()
+        clip.description.extras = PersistableBundle().apply {
+            putString("net.steampp.wattkit.clipboard_token", clipboardToken)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
             }
         }
         clipboard.setPrimaryClip(clip)
         val applicationContext = context.applicationContext
         Handler(Looper.getMainLooper()).postDelayed({
-            val currentText = clipboard.primaryClip
+            val currentClip = clipboard.primaryClip
+            val currentText = currentClip
                 ?.takeIf { it.itemCount > 0 }
                 ?.getItemAt(0)
                 ?.coerceToText(applicationContext)
                 ?.toString()
-            if (currentText == value) {
+            val isSameClipboardItem = currentClip?.description?.extras
+                ?.getString("net.steampp.wattkit.clipboard_token") == clipboardToken
+            if (isSameClipboardItem && currentText == value) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                     clipboard.clearPrimaryClip()
                 } else {
