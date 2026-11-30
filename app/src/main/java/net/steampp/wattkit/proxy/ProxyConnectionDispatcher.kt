@@ -137,7 +137,11 @@ object ProxyConnectionDispatcher {
         var bytesRead = 0
         var sniffedSni: String? = null
         if (targetPort == 443 || cleanInitialHost == null) {
-            val initial = readInitialPacket(clientIn)
+            val initial = try {
+                readInitialPacket(clientIn)
+            } catch (_: IOException) {
+                return@withContext false
+            }
             if (initial == null || initial.second <= 0) {
                 return@withContext false
             }

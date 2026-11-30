@@ -339,13 +339,11 @@ object DoHResolver {
         val clean = hostname.lowercase().trim().trimEnd('.')
         val combined = (discoveredIps + fallbackEdgePool).distinct()
         if (combined.size <= 1) return combined
-        val indexed = combined.withIndex().toList()
-        return indexed.sortedWith { a, b ->
-            val sa = ipScores[scoreKey(clean, a.value)] ?: 5_000L
-            val sb = ipScores[scoreKey(clean, b.value)] ?: 5_000L
-            val cmp = sa.compareTo(sb)
-            if (cmp != 0) cmp else a.index.compareTo(b.index)
-        }.map { it.value }
+        val scores = LongArray(combined.size) { ipScores[scoreKey(clean, combined[it])] ?: 5_000L }
+        return combined.indices.sortedWith { a, b ->
+            val cmp = scores[a].compareTo(scores[b])
+            if (cmp != 0) cmp else a.compareTo(b)
+        }.map { combined[it] }
     }
 
     /**

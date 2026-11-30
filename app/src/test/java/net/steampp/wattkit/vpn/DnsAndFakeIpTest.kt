@@ -10,10 +10,14 @@ import net.steampp.wattkit.proxy.DoHResolver
 import net.steampp.wattkit.proxy.ProxyConnectionDispatcher
 import net.steampp.wattkit.proxy.RuleManager
 import org.junit.Test
+import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.io.InputStream
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketTimeoutException
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 class DnsAndFakeIpTest {
@@ -241,6 +245,53 @@ class DnsAndFakeIpTest {
         )
         check(ranked == listOf("5.6.7.8", "1.2.3.4", "9.9.9.9")) { "Unexpected candidate order: $ranked" }
         DoHResolver.clearCache()
+    }
+
+    @Test fun relayConnectionReturnsFalseOnInitialPacketTimeout() = runBlocking {
+        val timingOutStream = object : InputStream() {
+            override fun read(): Int = throw SocketTimeoutException("TUN client stream idle timeout")
+            override fun read(b: ByteArray, off: Int, len: Int): Int =
+                throw SocketTimeoutException("TUN client stream idle timeout")
+        }
+        val ok = ProxyConnectionDispatcher.relayConnection(
+            clientIn = timingOutStream,
+            clientOut = ByteArrayOutputStream(),
+            initialHost = "steamcommunity.com",
+            fallbackIp = "198.18.0.10",
+            targetPort = 443,
+            vpnProtect = null
+        )
+        check(!ok) { "Expected relayConnection to return false on initial packet SocketTimeoutException" }
+    }
+
+    @Test fun dohCandidateRankingIsSafeUnderConcurrentScoreMutations() {
+        DoHResolver.clearCache()
+        val host = "concurrent.rank.example.org"
+        val candidates = (1..64).map { "203.0.113.$it" }
+        val keepMutating = AtomicBoolean(true)
+        val mutator = Thread {
+            var i = 0
+            while (keepMutating.get()) {
+                val ip = candidates[i % candidates.size]
+                if ((i and 1) == 0) {
+                    DoHResolver.recordIpSuccess(host, ip, ((i * 37) % 1000 + 1).toLong())
+                } else {
+                    DoHResolver.markIpFailed(host, ip)
+                }
+                i++
+            }
+        }.apply { start() }
+
+        try {
+            repeat(400) {
+                val ranked = DoHResolver.mergeAndRankCandidates(host, candidates, emptyList())
+                check(ranked.size == candidates.size)
+            }
+        } finally {
+            keepMutating.set(false)
+            mutator.join(1000)
+            DoHResolver.clearCache()
+        }
     }
 
     @Test fun smartDnsWireCacheServesRepeatUnmatchedDomainWithPatchedTransactionId() {
