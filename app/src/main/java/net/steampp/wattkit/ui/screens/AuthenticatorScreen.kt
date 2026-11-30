@@ -84,7 +84,7 @@ fun AuthenticatorScreen() {
     var selectedIndex by remember { mutableIntStateOf(0) }
     var showManualAddDialog by remember { mutableStateOf(false) }
     var showMaFileDialog by remember { mutableStateOf(false) }
-    var exportedBackupJson by remember { mutableStateOf<String?>(null) }
+    var pendingDeleteAccount by remember { mutableStateOf<SteamAccount?>(null) }
 
     var remainingSeconds by remember { mutableIntStateOf(SteamTotp.getRemainingSeconds()) }
     var timeSlice by remember { mutableLongStateOf(SteamTotp.currentSyncedTimeSeconds() / 30L) }
@@ -622,20 +622,8 @@ fun AuthenticatorScreen() {
                                     }
                                     Spacer(modifier = Modifier.width(8.dp))
                                     IconButton(
-                                        onClick = {
-                                            val removed = storage.removeAccount(acc.id)
-                                            hasDecryptError = storage.hasDecryptionError()
-                                            if (removed) {
-                                                accounts = storage.getAccounts()
-                                                if (selectedIndex >= accounts.size) {
-                                                    selectedIndex = (accounts.size - 1).coerceAtLeast(0)
-                                                }
-                                                Toast.makeText(context, "已删除账号 ${acc.accountName}", Toast.LENGTH_SHORT).show()
-                                            } else {
-                                                Toast.makeText(context, "加密库解密异常，已拒绝修改以保护原数据", Toast.LENGTH_LONG).show()
-                                            }
-                                        },
-                                        modifier = Modifier.size(28.dp)
+                                        onClick = { pendingDeleteAccount = acc },
+                                        modifier = Modifier.size(48.dp)
                                     ) {
                                         Icon(
                                             imageVector = Icons.Default.DeleteOutline,
@@ -704,6 +692,49 @@ fun AuthenticatorScreen() {
         item {
             Spacer(modifier = Modifier.height(120.dp))
         }
+    }
+
+    pendingDeleteAccount?.let { account ->
+        AlertDialog(
+            onDismissRequest = { pendingDeleteAccount = null },
+            containerColor = CupertinoColors.secondarySystemGroupedBackground,
+            title = { Text("删除令牌账号？", fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    "确定删除「${account.accountName}」吗？删除后将无法再生成该账号的验证码。请先确认已有可用备份。",
+                    color = CupertinoColors.secondaryLabel
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val removedIndex = accounts.indexOfFirst { it.id == account.id }
+                        val removed = storage.removeAccount(account.id)
+                        hasDecryptError = storage.hasDecryptionError()
+                        if (removed) {
+                            accounts = storage.getAccounts()
+                            selectedIndex = when {
+                                accounts.isEmpty() -> 0
+                                selectedIndex > removedIndex -> selectedIndex - 1
+                                selectedIndex == removedIndex -> removedIndex.coerceAtMost(accounts.lastIndex)
+                                else -> selectedIndex
+                            }
+                            Toast.makeText(context, "已删除账号 ${account.accountName}", Toast.LENGTH_SHORT).show()
+                        } else {
+                            Toast.makeText(context, "加密库解密异常，已拒绝修改以保护原数据", Toast.LENGTH_LONG).show()
+                        }
+                        pendingDeleteAccount = null
+                    }
+                ) {
+                    Text("删除", color = CupertinoColors.systemRed, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteAccount = null }) {
+                    Text("取消", color = CupertinoColors.secondaryLabel)
+                }
+            }
+        )
     }
 
     // Dialog 1: Manual Add Account
