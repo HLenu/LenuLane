@@ -125,12 +125,36 @@ fun AuthenticatorScreen() {
         }
     }
 
+    fun copySensitiveText(label: String, value: String, successMessage: String) {
+        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        val clip = ClipData.newPlainText(label, value)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            clip.description.extras = PersistableBundle().apply {
+                putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+            }
+        }
+        clipboard.setPrimaryClip(clip)
+        coroutineScope.launch {
+            delay(60_000L)
+            val currentText = clipboard.primaryClip
+                ?.takeIf { it.itemCount > 0 }
+                ?.getItemAt(0)
+                ?.coerceToText(context)
+                ?.toString()
+            if (currentText == value) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    clipboard.clearPrimaryClip()
+                } else {
+                    clipboard.setPrimaryClip(ClipData.newPlainText("", ""))
+                }
+            }
+        }
+        Toast.makeText(context, successMessage, Toast.LENGTH_SHORT).show()
+    }
+
     fun copyToClipboard(code: String) {
         if (code == "-----" || code == "ERROR") return
-        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        val clip = ClipData.newPlainText("Steam Guard Code", code)
-        clipboard.setPrimaryClip(clip)
-        Toast.makeText(context, "已复制验证码: $code", Toast.LENGTH_SHORT).show()
+        copySensitiveText("Steam Guard Code", code, "已复制验证码")
     }
 
     fun syncTime() {
@@ -564,9 +588,7 @@ fun AuthenticatorScreen() {
                                             "conf"
                                         )
                                         if (!hash.isNullOrBlank()) {
-                                            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                            clipboard.setPrimaryClip(ClipData.newPlainText("Steam Conf Hash", "$nowSec:$hash"))
-                                            Toast.makeText(context, "已复制交易确认 Hash ($nowSec)", Toast.LENGTH_SHORT).show()
+                                            copySensitiveText("Steam Conf Hash", "$nowSec:$hash", "已复制交易确认 Hash")
                                         }
                                     }
                             ) {
