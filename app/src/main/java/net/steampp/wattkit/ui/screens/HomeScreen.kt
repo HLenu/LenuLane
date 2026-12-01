@@ -52,6 +52,7 @@ import net.steampp.wattkit.proxy.RuleManager
 import net.steampp.wattkit.proxy.TrafficTelemetry
 import net.steampp.wattkit.ui.cupertino.CupertinoColors
 import net.steampp.wattkit.vpn.WattVpnService
+import java.util.Locale
 
 @Composable
 fun HomeScreen(
@@ -66,6 +67,11 @@ fun HomeScreen(
     val vpnStartTime by WattVpnService.startTime.collectAsStateWithLifecycle()
     val networkStatus by WattVpnService.networkStatus.collectAsStateWithLifecycle()
     val dnsCacheHits by WattVpnService.dnsCacheHits.collectAsStateWithLifecycle()
+    val serviceStatus by WattVpnService.serviceStatus.collectAsStateWithLifecycle()
+    val isSystemManaged by WattVpnService.isSystemManaged.collectAsStateWithLifecycle()
+    val lastFailureReason by WattVpnService.lastFailureReason.collectAsStateWithLifecycle()
+    val isTransitioning = WattVpnService.isTransitioningStatus(serviceStatus)
+    val isFailed = !isVpnRunning && serviceStatus == WattVpnService.STATUS_FAILED
 
     val routingMode by RuleManager.routingMode.collectAsStateWithLifecycle()
     val dohProvider by RuleManager.dohProvider.collectAsStateWithLifecycle()
@@ -147,7 +153,7 @@ fun HomeScreen(
     val minutes = (elapsedSeconds % 3600) / 60
     val seconds = elapsedSeconds % 60
     val formattedDuration = if (isVpnRunning) {
-        String.format("%02d:%02d:%02d", hours, minutes, seconds)
+        String.format(Locale.US, "%02d:%02d:%02d", hours, minutes, seconds)
     } else {
         "--:--:--"
     }
@@ -228,7 +234,11 @@ fun HomeScreen(
                             modifier = Modifier
                                 .clip(CircleShape)
                                 .background(
-                                    if (isVpnRunning) CupertinoColors.brandContainer else CupertinoColors.systemGroupedBackground
+                                    when {
+                                        isVpnRunning || isTransitioning -> CupertinoColors.brandContainer
+                                        isFailed -> CupertinoColors.systemRed.copy(alpha = 0.14f)
+                                        else -> CupertinoColors.systemGroupedBackground
+                                    }
                                 )
                                 .padding(horizontal = 10.dp, vertical = 5.dp)
                         ) {
@@ -237,15 +247,29 @@ fun HomeScreen(
                                     .size(7.dp)
                                     .clip(CircleShape)
                                     .background(
-                                        if (isVpnRunning) CupertinoColors.brandPrimary else CupertinoColors.systemGray
+                                        when {
+                                            isVpnRunning || isTransitioning -> CupertinoColors.brandPrimary
+                                            isFailed -> CupertinoColors.systemRed
+                                            else -> CupertinoColors.systemGray
+                                        }
                                     )
                             )
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(
-                                text = if (isVpnRunning) "双路径隧道 · 运行中" else "双路径隧道 · 待命",
+                                text = when {
+                                    isVpnRunning && isSystemManaged -> "系统始终开启 · 运行中"
+                                    isVpnRunning -> "双路径隧道 · 运行中"
+                                    isTransitioning -> "双路径隧道 · $serviceStatus"
+                                    isFailed -> "双路径隧道 · 启动失败"
+                                    else -> "双路径隧道 · 待命"
+                                },
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.SemiBold,
-                                color = if (isVpnRunning) CupertinoColors.brandOnContainer else CupertinoColors.secondaryLabel
+                                color = when {
+                                    isVpnRunning || isTransitioning -> CupertinoColors.brandOnContainer
+                                    isFailed -> CupertinoColors.systemRed
+                                    else -> CupertinoColors.secondaryLabel
+                                }
                             )
                         }
 
@@ -262,7 +286,13 @@ fun HomeScreen(
                     Spacer(modifier = Modifier.height(14.dp))
 
                     Text(
-                        text = if (isVpnRunning) "双路径分流已就绪" else "开启双路径智能分流",
+                        text = when {
+                            isVpnRunning && isSystemManaged -> "系统始终开启管理中"
+                            isVpnRunning -> "双路径分流已就绪"
+                            isTransitioning -> "$serviceStatus…"
+                            isFailed -> "隧道启动失败"
+                            else -> "开启双路径智能分流"
+                        },
                         fontSize = 24.sp,
                         fontWeight = FontWeight.Bold,
                         color = CupertinoColors.label
@@ -271,13 +301,18 @@ fun HomeScreen(
                     Spacer(modifier = Modifier.height(4.dp))
 
                     Text(
-                        text = if (isVpnRunning) {
-                            "活跃规则 $enabledRuleCount/$totalRuleCount · 规则命中 $totalHits · DNS 缓存命中 $dnsCacheHits · 活跃连接 $activeConns"
-                        } else {
-                            "进程内 RFC 7323 Fake-IP 双路径分流与自适应 TLS 分片，常规流量零损耗直连"
+                        text = when {
+                            isVpnRunning ->
+                                "活跃规则 $enabledRuleCount/$totalRuleCount · 规则命中 $totalHits · DNS 缓存命中 $dnsCacheHits · 活跃连接 $activeConns"
+                            isFailed && lastFailureReason.isNotBlank() ->
+                                lastFailureReason
+                            isTransitioning ->
+                                "正在切换本地 VPN 隧道状态，请稍候…"
+                            else ->
+                                "进程内 RFC 7323 Fake-IP 双路径分流与自适应 TLS 分片，常规流量零损耗直连"
                         },
                         fontSize = 13.sp,
-                        color = CupertinoColors.secondaryLabel,
+                        color = if (isFailed) CupertinoColors.systemRed else CupertinoColors.secondaryLabel,
                         lineHeight = 18.sp
                     )
 
@@ -321,8 +356,8 @@ fun HomeScreen(
 
                     Surface(
                         shape = RoundedCornerShape(16.dp),
-                        color = if (isVpnRunning) CupertinoColors.brandContainer else CupertinoColors.brandPrimary,
-                        border = if (isVpnRunning) BorderStroke(1.dp, CupertinoColors.brandSecondary) else null,
+                        color = if (isVpnRunning || isTransitioning) CupertinoColors.brandContainer else CupertinoColors.brandPrimary,
+                        border = if (isVpnRunning || isTransitioning) BorderStroke(1.dp, CupertinoColors.brandSecondary) else null,
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(50.dp)
@@ -330,6 +365,7 @@ fun HomeScreen(
                             .clickable(
                                 interactionSource = interactionSource,
                                 indication = null,
+                                enabled = !isTransitioning,
                                 onClick = onToggleVpn
                             )
                     ) {
@@ -339,17 +375,23 @@ fun HomeScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Icon(
-                                imageVector = Icons.Default.PowerSettingsNew,
+                                imageVector = if (isVpnRunning && isSystemManaged) Icons.Default.Settings else Icons.Default.PowerSettingsNew,
                                 contentDescription = null,
-                                tint = if (isVpnRunning) CupertinoColors.brandOnContainer else CupertinoColors.onBrandPrimary,
+                                tint = if (isVpnRunning || isTransitioning) CupertinoColors.brandOnContainer else CupertinoColors.onBrandPrimary,
                                 modifier = Modifier.size(20.dp)
                             )
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
-                                text = if (isVpnRunning) "停止加速服务" else "开启双路径加速",
+                                text = when {
+                                    isTransitioning -> "$serviceStatus…"
+                                    isVpnRunning && isSystemManaged -> "在系统设置中管理 VPN"
+                                    isVpnRunning -> "停止加速服务"
+                                    isFailed -> "重试开启双路径加速"
+                                    else -> "开启双路径加速"
+                                },
                                 fontSize = 16.sp,
                                 fontWeight = FontWeight.Bold,
-                                color = if (isVpnRunning) CupertinoColors.brandOnContainer else CupertinoColors.onBrandPrimary
+                                color = if (isVpnRunning || isTransitioning) CupertinoColors.brandOnContainer else CupertinoColors.onBrandPrimary
                             )
                         }
                     }
@@ -813,9 +855,9 @@ private fun LaneFlowTrack(
 
 private fun formatLaneBytes(bytes: Long): String = when {
     bytes < 1024L -> "$bytes B"
-    bytes < 1024L * 1024L -> String.format("%.1f KB", bytes / 1024.0)
-    bytes < 1024L * 1024L * 1024L -> String.format("%.1f MB", bytes / (1024.0 * 1024.0))
-    else -> String.format("%.2f GB", bytes / (1024.0 * 1024.0 * 1024.0))
+    bytes < 1024L * 1024L -> String.format(Locale.US, "%.1f KB", bytes / 1024.0)
+    bytes < 1024L * 1024L * 1024L -> String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
+    else -> String.format(Locale.US, "%.2f GB", bytes / (1024.0 * 1024.0 * 1024.0))
 }
 
 @Composable
@@ -846,8 +888,8 @@ fun ShortcutCard(
     subtitle: String,
     icon: ImageVector,
     iconBgColor: Color,
-    iconTint: Color = Color.White,
     modifier: Modifier = Modifier,
+    iconTint: Color = Color.White,
     onClick: () -> Unit
 ) {
     val interactionSource = remember { MutableInteractionSource() }

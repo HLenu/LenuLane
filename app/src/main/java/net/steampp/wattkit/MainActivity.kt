@@ -7,9 +7,11 @@ import android.content.pm.PackageManager
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.widget.Toast
 import androidx.fragment.app.FragmentActivity
 import androidx.activity.SystemBarStyle
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -30,6 +32,7 @@ import androidx.compose.material.icons.filled.*
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -62,13 +65,10 @@ class MainActivity : FragmentActivity() {
     private val selectedTabState = mutableIntStateOf(0)
 
     private fun Intent.readInitialTab(defaultTab: Int): Int {
-        val rawValue = extras?.get(EXTRA_INITIAL_TAB)
-        val parsed = when (rawValue) {
-            is Number -> rawValue.toInt()
-            is String -> rawValue.toIntOrNull()
-            else -> null
-        }
-        return (parsed ?: defaultTab).coerceIn(0, 3)
+        if (!hasExtra(EXTRA_INITIAL_TAB)) return defaultTab.coerceIn(0, 3)
+        val stringVal = getStringExtra(EXTRA_INITIAL_TAB)?.toIntOrNull()
+        val parsed = stringVal ?: getIntExtra(EXTRA_INITIAL_TAB, defaultTab)
+        return parsed.coerceIn(0, 3)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -116,7 +116,21 @@ fun WattKitCupertinoApp(selectedTabState: MutableIntState) {
     val themeMode by AppAppearance.themeMode.collectAsStateWithLifecycle()
     val isDark = themeMode.resolve(isSystemInDarkTheme())
     val isVpnRunning by WattVpnService.isRunning.collectAsStateWithLifecycle()
+    val vpnServiceStatus by WattVpnService.serviceStatus.collectAsStateWithLifecycle()
     val isSystemManaged by WattVpnService.isSystemManaged.collectAsStateWithLifecycle()
+    val tabStateHolder = rememberSaveableStateHolder()
+
+    BackHandler(enabled = selectedTab != 0) {
+        selectedTab = 0
+    }
+
+    fun openSystemVpnSettings() {
+        try {
+            context.startActivity(Intent(Settings.ACTION_VPN_SETTINGS))
+        } catch (_: Exception) {
+            Toast.makeText(context, "请在系统设置 -> 网络与互联网 -> VPN 中管理始终开启状态", Toast.LENGTH_LONG).show()
+        }
+    }
 
     fun startVpnService() {
         val intent = Intent(context, WattVpnService::class.java).apply {
@@ -159,13 +173,21 @@ fun WattKitCupertinoApp(selectedTabState: MutableIntState) {
     }
 
     fun toggleVpn() {
+        if (WattVpnService.isTransitioningStatus(vpnServiceStatus)) {
+            return
+        }
         if (isVpnRunning && isSystemManaged) {
-            Toast.makeText(context, "VPN 由系统始终开启管理，请在系统 VPN 设置中关闭", Toast.LENGTH_LONG).show()
+            Toast.makeText(context, "VPN 由系统始终开启管理，已打开系统 VPN 设置", Toast.LENGTH_LONG).show()
+            openSystemVpnSettings()
         } else if (isVpnRunning) {
             val intent = Intent(context, WattVpnService::class.java).apply {
                 action = WattVpnService.ACTION_STOP
             }
-            context.startService(intent)
+            try {
+                context.startService(intent)
+            } catch (_: IllegalStateException) {
+                Toast.makeText(context, "无法发送停止请求，请稍后重试", Toast.LENGTH_SHORT).show()
+            }
         } else if (
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
@@ -177,14 +199,22 @@ fun WattKitCupertinoApp(selectedTabState: MutableIntState) {
     }
 
     fun restartVpn() {
+        if (WattVpnService.isTransitioningStatus(vpnServiceStatus)) {
+            return
+        }
         if (isVpnRunning && isSystemManaged) {
             Toast.makeText(context, "VPN 由系统始终开启管理，请在系统 VPN 设置中调整", Toast.LENGTH_LONG).show()
+            openSystemVpnSettings()
         } else if (isVpnRunning) {
             val intent = Intent(context, WattVpnService::class.java).apply {
                 action = WattVpnService.ACTION_RESTART
                 putExtra(WattVpnService.EXTRA_APP_REQUEST, true)
             }
-            context.startService(intent)
+            try {
+                context.startService(intent)
+            } catch (_: IllegalStateException) {
+                Toast.makeText(context, "无法重建隧道，请稍后重试", Toast.LENGTH_SHORT).show()
+            }
         }
     }
 
@@ -200,9 +230,9 @@ fun WattKitCupertinoApp(selectedTabState: MutableIntState) {
     val colorScheme = if (isDark) {
         darkColorScheme(
             primary = CupertinoColors.brandPrimary,
-            onPrimary = Color(0xFF111723),
+            onPrimary = CupertinoColors.onBrandPrimary,
             secondary = CupertinoColors.brandSecondary,
-            onSecondary = Color(0xFF111723),
+            onSecondary = CupertinoColors.onBrandSecondary,
             background = CupertinoColors.systemGroupedBackground,
             surface = CupertinoColors.secondarySystemGroupedBackground,
             onSurface = CupertinoColors.label,
@@ -213,9 +243,9 @@ fun WattKitCupertinoApp(selectedTabState: MutableIntState) {
     } else {
         lightColorScheme(
             primary = CupertinoColors.brandPrimary,
-            onPrimary = Color.White,
+            onPrimary = CupertinoColors.onBrandPrimary,
             secondary = CupertinoColors.brandSecondary,
-            onSecondary = Color.White,
+            onSecondary = CupertinoColors.onBrandSecondary,
             background = CupertinoColors.systemGroupedBackground,
             surface = CupertinoColors.secondarySystemGroupedBackground,
             onSurface = CupertinoColors.label,
@@ -259,19 +289,21 @@ fun WattKitCupertinoApp(selectedTabState: MutableIntState) {
             label = "ios_tab_transition",
             modifier = Modifier.fillMaxSize()
         ) { tabIndex ->
-            when (tabIndex) {
-                0 -> HomeScreen(
-                    isVpnRunning = isVpnRunning,
-                    onToggleVpn = { toggleVpn() },
-                    onNavigateToTab = { tab -> selectedTab = tab }
-                )
-                1 -> AccelerationScreen(
-                    isVpnRunning = isVpnRunning,
-                    onToggleVpn = { toggleVpn() },
-                    onRestartVpn = { restartVpn() }
-                )
-                2 -> AuthenticatorScreen()
-                3 -> SettingsScreen()
+            tabStateHolder.SaveableStateProvider(key = tabIndex) {
+                when (tabIndex) {
+                    0 -> HomeScreen(
+                        isVpnRunning = isVpnRunning,
+                        onToggleVpn = { toggleVpn() },
+                        onNavigateToTab = { tab -> selectedTab = tab }
+                    )
+                    1 -> AccelerationScreen(
+                        isVpnRunning = isVpnRunning,
+                        onToggleVpn = { toggleVpn() },
+                        onRestartVpn = { restartVpn() }
+                    )
+                    2 -> AuthenticatorScreen()
+                    3 -> SettingsScreen()
+                }
             }
         }
 

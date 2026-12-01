@@ -2,6 +2,7 @@ package net.steampp.wattkit.ui.cupertino
 
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 
 object CupertinoColors {
     private data class Palette(
@@ -117,7 +118,7 @@ object CupertinoColors {
         quaternaryLabel = Color(0xFF69778F),
         separator = Color(0x446B85B8),
         opaqueSeparator = Color(0xFF39475E),
-        tertiarySystemFill = Color(0x2D3D57),
+        tertiarySystemFill = Color(0xFF283650),
         liquidGlassBar = Color(0xF21B2536),
         liquidGlassBorder = Color(0x557D95C5),
         liquidGlassCard = Color(0xFA1C2638)
@@ -130,6 +131,9 @@ object CupertinoColors {
     val brandSecondary get() = palette.brandSecondary
     val onBrandPrimary get() = if (isDark) Color(0xFF111723) else Color.White
     val onBrandSecondary get() = Color(0xFF1A2336)
+
+    fun foregroundFor(background: Color): Color =
+        if (background.luminance() > 0.42f) Color(0xFF111723) else Color.White
     val brandContainer get() = palette.brandContainer
     val brandOnContainer get() = palette.brandOnContainer
     val cardBorder get() = palette.cardBorder

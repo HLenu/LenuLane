@@ -20,6 +20,7 @@ import androidx.compose.material.icons.automirrored.filled.CallSplit
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -37,6 +38,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import net.steampp.wattkit.proxy.*
 import net.steampp.wattkit.ui.cupertino.*
+import net.steampp.wattkit.vpn.WattVpnService
 import java.util.Locale
 
 private data class InstalledAppEntry(
@@ -61,11 +63,15 @@ fun AccelerationScreen(
     val selectedAppPackages by RuleManager.selectedAppPackages.collectAsStateWithLifecycle()
     val upstreamProxy by RuleManager.upstreamProxy.collectAsStateWithLifecycle()
     val ruleStats by TrafficTelemetry.ruleStats.collectAsStateWithLifecycle()
+    val serviceStatus by WattVpnService.serviceStatus.collectAsStateWithLifecycle()
+    val isSystemManaged by WattVpnService.isSystemManaged.collectAsStateWithLifecycle()
+    val lastFailureReason by WattVpnService.lastFailureReason.collectAsStateWithLifecycle()
+    val isTransitioning = WattVpnService.isTransitioningStatus(serviceStatus)
 
-    var selectedCategory by remember { mutableStateOf(RuleCategory.ALL) }
-    var searchQuery by remember { mutableStateOf("") }
-    var expandedRuleId by remember { mutableStateOf<String?>(null) }
-    var showEngineSettings by remember { mutableStateOf(true) }
+    var selectedCategory by rememberSaveable { mutableStateOf(RuleCategory.ALL) }
+    var searchQuery by rememberSaveable { mutableStateOf("") }
+    var expandedRuleId by rememberSaveable { mutableStateOf<String?>(null) }
+    var showEngineSettings by rememberSaveable { mutableStateOf(true) }
     var showUpstreamDialog by remember { mutableStateOf(false) }
     var showAppSplitDialog by remember { mutableStateOf(false) }
     var showCustomRuleDialog by remember { mutableStateOf(false) }
@@ -107,17 +113,25 @@ fun AccelerationScreen(
             ) {
                 CupertinoCell(
                     title = "LenuLane 双路径加速引擎",
-                    subtitle = if (isVpnRunning) {
-                        "运行中 · ${routingMode.displayName}"
-                    } else {
-                        "未启动 · 授权 VPN 后建立双路径智能分流"
+                    subtitle = when {
+                        isVpnRunning && isSystemManaged -> "系统始终开启接管中 · ${routingMode.displayName}"
+                        isVpnRunning -> "运行中 · ${routingMode.displayName}"
+                        isTransitioning -> "$serviceStatus…"
+                        serviceStatus == WattVpnService.STATUS_FAILED ->
+                            "启动失败${if (lastFailureReason.isNotBlank()) " · $lastFailureReason" else ""}"
+                        else -> "未启动 · 授权 VPN 后建立双路径智能分流"
                     },
                     icon = Icons.Default.Bolt,
-                    iconBackgroundColor = if (isVpnRunning) CupertinoColors.brandPrimary else CupertinoColors.systemGray3,
+                    iconBackgroundColor = when {
+                        isVpnRunning || isTransitioning -> CupertinoColors.brandPrimary
+                        serviceStatus == WattVpnService.STATUS_FAILED -> CupertinoColors.systemRed
+                        else -> CupertinoColors.systemGray3
+                    },
                     showDivider = false,
                     trailingContent = {
                         CupertinoSwitch(
                             checked = isVpnRunning,
+                            enabled = !isTransitioning,
                             onCheckedChange = { onToggleVpn() }
                         )
                     }

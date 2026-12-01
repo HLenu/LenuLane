@@ -20,6 +20,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -52,7 +53,7 @@ fun SettingsScreen() {
     var generatedHostsText by remember { mutableStateOf<String?>(null) }
     var results by remember { mutableStateOf<List<DiagnosticResult>>(emptyList()) }
     var hostsResult by remember { mutableStateOf<HostsInspectionResult?>(null) }
-    var urlInput by remember { mutableStateOf("") }
+    var urlInput by rememberSaveable { mutableStateOf("") }
     var isUrlDiagnosing by remember { mutableStateOf(false) }
     var urlReport by remember { mutableStateOf<UrlDiagnosticReport?>(null) }
     var showApplyModeDialog by remember { mutableStateOf(false) }

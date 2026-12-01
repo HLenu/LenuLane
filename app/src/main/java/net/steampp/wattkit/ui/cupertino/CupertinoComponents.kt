@@ -7,6 +7,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -25,6 +26,7 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -66,13 +68,14 @@ fun CupertinoSwitch(
             .size(width = CupertinoTokens.Size.switchWidth, height = CupertinoTokens.Size.switchHeight)
             .clip(CircleShape)
             .background(trackColor)
-            .clickable(
+            .toggleable(
+                value = checked,
                 interactionSource = interactionSource,
                 indication = null,
-                enabled = enabled
-            ) {
-                onCheckedChange?.invoke(!checked)
-            },
+                enabled = enabled && onCheckedChange != null,
+                role = Role.Switch,
+                onValueChange = { next -> onCheckedChange?.invoke(next) }
+            ),
         contentAlignment = Alignment.CenterStart
     ) {
         Box(
@@ -170,7 +173,7 @@ fun CupertinoCell(
                     Icon(
                         imageVector = icon,
                         contentDescription = null,
-                        tint = Color.White,
+                        tint = CupertinoColors.foregroundFor(iconBackgroundColor),
                         modifier = Modifier.size(18.dp)
                     )
                 }
@@ -347,7 +350,7 @@ fun CupertinoFilterPill(
             text = text,
             fontSize = 13.sp,
             fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
-            color = if (isSelected) Color.White else CupertinoColors.secondaryLabel
+            color = if (isSelected) CupertinoColors.onBrandPrimary else CupertinoColors.secondaryLabel
         )
     }
 }

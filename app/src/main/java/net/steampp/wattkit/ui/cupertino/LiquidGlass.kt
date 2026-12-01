@@ -27,14 +27,15 @@ fun Modifier.liquidGlass(
         .background(backgroundColor)
 
     return if (showSpecularBorder) {
+        val rim = CupertinoColors.liquidGlassBorder
         base.border(
             BorderStroke(
                 width = borderStrokeWidth,
                 brush = Brush.verticalGradient(
                     listOf(
-                        Color(0x20000000),
-                        Color(0x0F000000),
-                        Color(0x05000000)
+                        rim,
+                        rim.copy(alpha = rim.alpha * 0.55f),
+                        rim.copy(alpha = rim.alpha * 0.25f)
                     )
                 )
             ),
