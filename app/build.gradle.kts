@@ -115,4 +115,6 @@ dependencies {
 
     // Unit tests for pure-JVM protocol, DNS, TLS, and TOTP logic
     testImplementation("junit:junit:4.13.2")
+    // android.jar only stubs org.json; tests for config/subscription parsing need a real implementation.
+    testImplementation("org.json:json:20240303")
 }
