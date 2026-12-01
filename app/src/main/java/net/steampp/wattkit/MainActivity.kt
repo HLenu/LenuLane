@@ -8,6 +8,8 @@ import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.util.Log
+import android.util.SparseArray
 import android.widget.Toast
 import androidx.fragment.app.FragmentActivity
 import androidx.activity.SystemBarStyle
@@ -15,15 +17,21 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.animation.*
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
-import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
@@ -31,7 +39,6 @@ import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -46,15 +53,26 @@ import androidx.compose.ui.unit.sp
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import net.steampp.wattkit.proxy.RuleManager
+import net.steampp.wattkit.proxy.RuleSubscription
+import net.steampp.wattkit.ui.UiIntents
 import net.steampp.wattkit.ui.cupertino.AppAppearance
 import net.steampp.wattkit.ui.cupertino.CupertinoColors
-import net.steampp.wattkit.ui.cupertino.ThemeMode
+import net.steampp.wattkit.ui.cupertino.CupertinoTokens
+import net.steampp.wattkit.ui.cupertino.LaneBottomSheet
+import net.steampp.wattkit.ui.cupertino.LaneSheetAction
 import net.steampp.wattkit.ui.cupertino.liquidGlass
 import net.steampp.wattkit.ui.screens.AccelerationScreen
 import net.steampp.wattkit.ui.screens.AuthenticatorScreen
 import net.steampp.wattkit.ui.screens.HomeScreen
+import net.steampp.wattkit.ui.screens.OnboardingScreen
+import net.steampp.wattkit.ui.screens.PreferencesScreen
 import net.steampp.wattkit.ui.screens.SettingsScreen
 import net.steampp.wattkit.vpn.WattVpnService
+
+/** Full-screen layers rendered above the tab shell (instead of it). */
+enum class MainOverlay { PREFERENCES }
 
 class MainActivity : FragmentActivity() {
     companion object {
@@ -62,12 +80,21 @@ class MainActivity : FragmentActivity() {
         // Fixed, low request codes: the ActivityResultContracts launchers route through
         // FragmentActivity.startActivityForResult, whose registry request codes can exceed
         // 0xFFFF and make the framework throw "Can only use lower 16 bits for requestCode".
+        // androidx.activity 1.9.1 allocates those codes as Random.nextInt(2147418112) + 65536,
+        // so every result-taking launch (VPN consent, permissions, SAF documents) must use these.
         private const val RC_POST_NOTIFICATIONS = 4201
         private const val RC_VPN_CONSENT = 4202
+        const val RC_CREATE_DOCUMENT = 4203
+        const val RC_OPEN_DOCUMENT = 4204
+        private const val TAG = "MainActivity"
     }
 
     private var onNotificationPermissionResult: ((Boolean) -> Unit)? = null
     private var onVpnConsentResult: ((Boolean) -> Unit)? = null
+    private val activityResultCallbacks = SparseArray<(Int, Intent?) -> Unit>()
+
+    private val selectedTabState = mutableIntStateOf(0)
+    private val overlayState = mutableStateOf<MainOverlay?>(null)
 
     fun requestNotificationPermissionThen(onResult: (Boolean) -> Unit) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
@@ -90,10 +117,33 @@ class MainActivity : FragmentActivity() {
         }
         onVpnConsentResult = onResult
         try {
+            @Suppress("DEPRECATION")
             startActivityForResult(prepareIntent, RC_VPN_CONSENT)
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.w(TAG, "VPN consent activity could not be started: ${e.message}")
             onVpnConsentResult = null
             onResult(false)
+        }
+    }
+
+    /**
+     * Starts [intent] for a result under one of the fixed RC_* codes and returns false when
+     * another launch already owns that code or the system has no handler for the intent.
+     */
+    fun launchForResult(intent: Intent, requestCode: Int, onResult: (Int, Intent?) -> Unit): Boolean {
+        if (activityResultCallbacks.indexOfKey(requestCode) >= 0) {
+            Log.w(TAG, "Ignoring launch for request code $requestCode: already in flight")
+            return false
+        }
+        activityResultCallbacks.put(requestCode, onResult)
+        return try {
+            @Suppress("DEPRECATION")
+            startActivityForResult(intent, requestCode)
+            true
+        } catch (e: Exception) {
+            Log.w(TAG, "No handler for ${intent.action}: ${e.message}")
+            activityResultCallbacks.remove(requestCode)
+            false
         }
     }
 
@@ -110,16 +160,22 @@ class MainActivity : FragmentActivity() {
         }
     }
 
+    @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        @Suppress("DEPRECATION")
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == RC_VPN_CONSENT) {
             val callback = onVpnConsentResult
             onVpnConsentResult = null
             callback?.invoke(resultCode == Activity.RESULT_OK)
+            return
+        }
+        val callback = activityResultCallbacks.get(requestCode)
+        if (callback != null) {
+            activityResultCallbacks.remove(requestCode)
+            callback(resultCode, data)
         }
     }
-
-    private val selectedTabState = mutableIntStateOf(0)
 
     private fun Intent.readInitialTab(defaultTab: Int): Int {
         if (!hasExtra(EXTRA_INITIAL_TAB)) return defaultTab.coerceIn(0, 3)
@@ -128,10 +184,41 @@ class MainActivity : FragmentActivity() {
         return parsed.coerceIn(0, 3)
     }
 
+    /** Handles `lenulane://` links. Returns true when the intent was consumed as a deep link. */
+    private fun handleDeepLink(intent: Intent?): Boolean {
+        val data = intent?.data ?: return false
+        if (!data.scheme.equals("lenulane", ignoreCase = true)) return false
+        if (!data.host.equals("rules", ignoreCase = true)) {
+            Toast.makeText(this, "不支持的 LenuLane 链接", Toast.LENGTH_SHORT).show()
+            return true
+        }
+        val url = try {
+            data.getQueryParameter("url")
+        } catch (e: Exception) {
+            null
+        }
+        if (url.isNullOrBlank()) {
+            Toast.makeText(this, "链接里没有订阅地址", Toast.LENGTH_SHORT).show()
+            return true
+        }
+        val error = RuleSubscription.validateUrl(url)
+        if (error != null) {
+            Toast.makeText(this, error, Toast.LENGTH_LONG).show()
+            return true
+        }
+        RuleSubscription.setSubscriptionUrl(url)
+        RuleSubscription.requestImmediateCheck()
+        UiIntents.requestOpenSubscription()
+        selectedTabState.intValue = 3
+        overlayState.value = MainOverlay.PREFERENCES
+        return true
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         AppAppearance.initialize(this)
         selectedTabState.intValue = intent.readInitialTab(0)
+        handleDeepLink(intent)
         val systemDark = (resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
             android.content.res.Configuration.UI_MODE_NIGHT_YES
         val initialDark = AppAppearance.themeMode.value.resolve(systemDark)
@@ -155,36 +242,51 @@ class MainActivity : FragmentActivity() {
             }
         )
         setContent {
-            WattKitCupertinoApp(selectedTabState)
+            WattKitCupertinoApp(selectedTabState, overlayState)
         }
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        selectedTabState.intValue = intent.readInitialTab(selectedTabState.intValue)
+        if (!handleDeepLink(intent)) {
+            selectedTabState.intValue = intent.readInitialTab(selectedTabState.intValue)
+        }
     }
 }
 
 @Composable
-fun WattKitCupertinoApp(selectedTabState: MutableIntState) {
+fun WattKitCupertinoApp(
+    selectedTabState: MutableIntState,
+    overlayState: MutableState<MainOverlay?>
+) {
     val context = LocalContext.current
     var selectedTab by selectedTabState
+    var overlay by overlayState
     val themeMode by AppAppearance.themeMode.collectAsStateWithLifecycle()
+    val onboardingCompleted by AppAppearance.onboardingCompleted.collectAsStateWithLifecycle()
+    val vpnConsentExplained by AppAppearance.vpnConsentExplained.collectAsStateWithLifecycle()
     val isDark = themeMode.resolve(isSystemInDarkTheme())
     val isVpnRunning by WattVpnService.isRunning.collectAsStateWithLifecycle()
     val vpnServiceStatus by WattVpnService.serviceStatus.collectAsStateWithLifecycle()
     val isSystemManaged by WattVpnService.isSystemManaged.collectAsStateWithLifecycle()
     val tabStateHolder = rememberSaveableStateHolder()
 
-    BackHandler(enabled = selectedTab != 0) {
-        selectedTab = 0
+    var showVpnConsentSheet by remember { mutableStateOf(false) }
+
+    BackHandler(enabled = overlay != null || selectedTab != 0) {
+        if (overlay != null) {
+            overlay = null
+        } else {
+            selectedTab = 0
+        }
     }
 
     fun openSystemVpnSettings() {
         try {
             context.startActivity(Intent(Settings.ACTION_VPN_SETTINGS))
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.w("MainActivity", "VPN settings unavailable: ${e.message}")
             Toast.makeText(context, "请在系统设置 -> 网络与互联网 -> VPN 中管理始终开启状态", Toast.LENGTH_LONG).show()
         }
     }
@@ -225,7 +327,8 @@ fun WattKitCupertinoApp(selectedTabState: MutableIntState) {
             }
             try {
                 context.startService(intent)
-            } catch (_: IllegalStateException) {
+            } catch (e: IllegalStateException) {
+                Log.w("MainActivity", "Stop request rejected: ${e.message}")
                 Toast.makeText(context, "无法发送停止请求，请稍后重试", Toast.LENGTH_SHORT).show()
             }
         } else if (
@@ -242,13 +345,17 @@ fun WattKitCupertinoApp(selectedTabState: MutableIntState) {
                             Toast.LENGTH_LONG
                         ).show()
                     }
-                    beginVpnStart()
+                    if (vpnConsentExplained) beginVpnStart() else showVpnConsentSheet = true
                 }
-            } else {
+            } else if (vpnConsentExplained) {
                 beginVpnStart()
+            } else {
+                showVpnConsentSheet = true
             }
-        } else {
+        } else if (vpnConsentExplained) {
             beginVpnStart()
+        } else {
+            showVpnConsentSheet = true
         }
     }
 
@@ -266,7 +373,8 @@ fun WattKitCupertinoApp(selectedTabState: MutableIntState) {
             }
             try {
                 context.startService(intent)
-            } catch (_: IllegalStateException) {
+            } catch (e: IllegalStateException) {
+                Log.w("MainActivity", "Restart request rejected: ${e.message}")
                 Toast.makeText(context, "无法重建隧道，请稍后重试", Toast.LENGTH_SHORT).show()
             }
         }
@@ -310,112 +418,197 @@ fun WattKitCupertinoApp(selectedTabState: MutableIntState) {
     }
 
     MaterialTheme(colorScheme = colorScheme) {
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(CupertinoColors.systemGroupedBackground)
-            .statusBarsPadding()
-    ) {
-        // Native iOS Default Parallax Slide Animation between Tabs
-        AnimatedContent(
-            targetState = selectedTab,
-            transitionSpec = {
-                if (targetState > initialState) {
-                    (slideInHorizontally(
-                        animationSpec = spring(stiffness = 550f, dampingRatio = 0.85f)
-                    ) { width -> width / 4 } + fadeIn(animationSpec = tween(160)))
-                        .togetherWith(
-                            slideOutHorizontally(
-                                animationSpec = spring(stiffness = 550f, dampingRatio = 0.85f)
-                            ) { width -> -width / 4 } + fadeOut(animationSpec = tween(160))
-                        )
-                } else {
-                    (slideInHorizontally(
-                        animationSpec = spring(stiffness = 550f, dampingRatio = 0.85f)
-                    ) { width -> -width / 4 } + fadeIn(animationSpec = tween(160)))
-                        .togetherWith(
-                            slideOutHorizontally(
-                                animationSpec = spring(stiffness = 550f, dampingRatio = 0.85f)
-                            ) { width -> width / 4 } + fadeOut(animationSpec = tween(160))
-                        )
-                }
-            },
-            label = "ios_tab_transition",
-            modifier = Modifier.fillMaxSize()
-        ) { tabIndex ->
-            tabStateHolder.SaveableStateProvider(key = tabIndex) {
-                when (tabIndex) {
-                    0 -> HomeScreen(
-                        isVpnRunning = isVpnRunning,
-                        onToggleVpn = { toggleVpn() },
-                        onNavigateToTab = { tab -> selectedTab = tab }
-                    )
-                    1 -> AccelerationScreen(
-                        isVpnRunning = isVpnRunning,
-                        onToggleVpn = { toggleVpn() },
-                        onRestartVpn = { restartVpn() }
-                    )
-                    2 -> AuthenticatorScreen()
-                    3 -> SettingsScreen()
-                }
-            }
-        }
-
-        // Apple Music Style Floating Liquid Glass Dock in Light Mode
         Box(
             modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .navigationBarsPadding()
-                .padding(horizontal = 24.dp, vertical = 12.dp)
-                .fillMaxWidth()
-                .height(64.dp)
-                .shadow(
-                    elevation = 10.dp,
-                    shape = RoundedCornerShape(32.dp),
-                    spotColor = Color(0x33000000)
-                )
-                .liquidGlass(
-                    shape = RoundedCornerShape(32.dp),
-                    backgroundColor = CupertinoColors.liquidGlassBar,
-                    showSpecularBorder = true
-                )
+                .fillMaxSize()
+                .background(CupertinoColors.systemGroupedBackground)
+                .statusBarsPadding()
         ) {
-            Row(
-                modifier = Modifier.fillMaxSize(),
-                horizontalArrangement = Arrangement.SpaceAround,
-                verticalAlignment = Alignment.CenterVertically
+            if (!onboardingCompleted) {
+                OnboardingScreen(
+                    onFinished = { profileId ->
+                        if (profileId != null) {
+                            RuleManager.applyProfile(profileId)
+                        }
+                        AppAppearance.setVpnConsentExplained(context, true)
+                        AppAppearance.setOnboardingCompleted(context, true)
+                    }
+                )
+                return@Box
+            }
+
+            when (overlay) {
+                MainOverlay.PREFERENCES -> {
+                    PreferencesScreen(
+                        onBack = { overlay = null },
+                        onToggleVpn = { toggleVpn() },
+                        onOpenVpnSettings = { openSystemVpnSettings() }
+                    )
+                    return@Box
+                }
+                null -> Unit
+            }
+
+            // Content and dock are capped at a readable width so tablets and landscape
+            // do not stretch cards across the whole display.
+            Box(
+                modifier = Modifier
+                    .widthIn(max = 640.dp)
+                    .fillMaxHeight()
+                    .align(Alignment.TopCenter)
             ) {
-                CupertinoDockTabItem(
-                    title = "概览",
-                    selected = selectedTab == 0,
-                    selectedIcon = Icons.Filled.Home,
-                    unselectedIcon = Icons.Outlined.Home,
-                    onClick = { selectedTab = 0 }
-                )
-                CupertinoDockTabItem(
-                    title = "加速",
-                    selected = selectedTab == 1,
-                    selectedIcon = Icons.Filled.Bolt,
-                    unselectedIcon = Icons.Outlined.Bolt,
-                    onClick = { selectedTab = 1 }
-                )
-                CupertinoDockTabItem(
-                    title = "令牌",
-                    selected = selectedTab == 2,
-                    selectedIcon = Icons.Filled.Shield,
-                    unselectedIcon = Icons.Outlined.Shield,
-                    onClick = { selectedTab = 2 }
-                )
-                CupertinoDockTabItem(
-                    title = "工具",
-                    selected = selectedTab == 3,
-                    selectedIcon = Icons.Filled.Widgets,
-                    unselectedIcon = Icons.Outlined.Widgets,
-                    onClick = { selectedTab = 3 }
-                )
+                AnimatedContent(
+                    targetState = selectedTab,
+                    transitionSpec = {
+                        if (targetState > initialState) {
+                            (slideInHorizontally(
+                                animationSpec = spring(stiffness = 550f, dampingRatio = 0.85f)
+                            ) { width -> width / 4 } + fadeIn(animationSpec = tween(160)))
+                                .togetherWith(
+                                    slideOutHorizontally(
+                                        animationSpec = spring(stiffness = 550f, dampingRatio = 0.85f)
+                                    ) { width -> -width / 4 } + fadeOut(animationSpec = tween(160))
+                                )
+                        } else {
+                            (slideInHorizontally(
+                                animationSpec = spring(stiffness = 550f, dampingRatio = 0.85f)
+                            ) { width -> -width / 4 } + fadeIn(animationSpec = tween(160)))
+                                .togetherWith(
+                                    slideOutHorizontally(
+                                        animationSpec = spring(stiffness = 550f, dampingRatio = 0.85f)
+                                    ) { width -> width / 4 } + fadeOut(animationSpec = tween(160))
+                                )
+                        }
+                    },
+                    label = "ios_tab_transition",
+                    modifier = Modifier.fillMaxSize()
+                ) { tabIndex ->
+                    tabStateHolder.SaveableStateProvider(key = tabIndex) {
+                        when (tabIndex) {
+                            0 -> HomeScreen(
+                                isVpnRunning = isVpnRunning,
+                                onToggleVpn = { toggleVpn() },
+                                onNavigateToTab = { tab -> selectedTab = tab },
+                                onOpenPreferences = { overlay = MainOverlay.PREFERENCES }
+                            )
+                            1 -> AccelerationScreen(
+                                isVpnRunning = isVpnRunning,
+                                onToggleVpn = { toggleVpn() },
+                                onRestartVpn = { restartVpn() }
+                            )
+                            2 -> AuthenticatorScreen()
+                            3 -> SettingsScreen(
+                                onOpenPreferences = { overlay = MainOverlay.PREFERENCES }
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Floating Liquid Glass Dock
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(horizontal = 24.dp, vertical = 12.dp)
+                    .widthIn(max = 640.dp)
+                    .fillMaxWidth()
+                    .height(64.dp)
+                    .shadow(
+                        elevation = 10.dp,
+                        shape = RoundedCornerShape(32.dp),
+                        spotColor = Color(0x33000000)
+                    )
+                    .liquidGlass(
+                        shape = RoundedCornerShape(32.dp),
+                        backgroundColor = CupertinoColors.liquidGlassBar,
+                        showSpecularBorder = true
+                    )
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxSize(),
+                    horizontalArrangement = Arrangement.SpaceAround,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    CupertinoDockTabItem(
+                        title = "概览",
+                        selected = selectedTab == 0,
+                        selectedIcon = Icons.Filled.Home,
+                        unselectedIcon = Icons.Outlined.Home,
+                        onClick = { selectedTab = 0 }
+                    )
+                    CupertinoDockTabItem(
+                        title = "加速",
+                        selected = selectedTab == 1,
+                        selectedIcon = Icons.Filled.Bolt,
+                        unselectedIcon = Icons.Outlined.Bolt,
+                        onClick = { selectedTab = 1 },
+                        showLiveIndicator = isVpnRunning
+                    )
+                    CupertinoDockTabItem(
+                        title = "令牌",
+                        selected = selectedTab == 2,
+                        selectedIcon = Icons.Filled.Shield,
+                        unselectedIcon = Icons.Outlined.Shield,
+                        onClick = { selectedTab = 2 }
+                    )
+                    CupertinoDockTabItem(
+                        title = "工具",
+                        selected = selectedTab == 3,
+                        selectedIcon = Icons.Filled.Widgets,
+                        unselectedIcon = Icons.Outlined.Widgets,
+                        onClick = { selectedTab = 3 }
+                    )
+                }
             }
         }
     }
+
+    if (showVpnConsentSheet) {
+        LaneBottomSheet(
+            onDismiss = { showVpnConsentSheet = false },
+            title = "开启前，先说明一件事"
+        ) {
+            Text(
+                text = "Android 要求每个本地 VPN 都经过一次系统授权。LenuLane 用它在本机和应用之间转发流量，只接管你选中的网站，其余流量照常直连。",
+                fontSize = 14.sp,
+                lineHeight = 21.sp,
+                color = CupertinoColors.secondaryLabel
+            )
+            Spacer(modifier = Modifier.height(CupertinoTokens.Spacing.medium))
+            LaneSheetAction(
+                title = "数据不出本机",
+                subtitle = "分流、DNS 和分片都在手机上完成，不上传浏览记录",
+                icon = Icons.Default.Lock
+            )
+            LaneSheetAction(
+                title = "随时可以关闭",
+                subtitle = "通知栏或快捷磁贴一键停止，立即恢复原始网络",
+                icon = Icons.Default.PowerSettingsNew
+            )
+            Spacer(modifier = Modifier.height(CupertinoTokens.Spacing.medium))
+            Button(
+                onClick = {
+                    showVpnConsentSheet = false
+                    AppAppearance.setVpnConsentExplained(context, true)
+                    beginVpnStart()
+                },
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = CupertinoColors.brandPrimary,
+                    contentColor = CupertinoColors.onBrandPrimary
+                )
+            ) {
+                Text("继续，去授权", fontWeight = FontWeight.SemiBold)
+            }
+            TextButton(
+                onClick = { showVpnConsentSheet = false },
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text("暂不开启", color = CupertinoColors.secondaryLabel)
+            }
+        }
     }
 }
 
@@ -425,7 +618,8 @@ private fun CupertinoDockTabItem(
     selected: Boolean,
     selectedIcon: ImageVector,
     unselectedIcon: ImageVector,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    showLiveIndicator: Boolean = false
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val isPressed by interactionSource.collectIsPressedAsState()
@@ -434,6 +628,7 @@ private fun CupertinoDockTabItem(
         animationSpec = spring(dampingRatio = 0.7f, stiffness = 500f),
         label = "tab_scale"
     )
+    val reduceMotion by AppAppearance.reduceMotion.collectAsStateWithLifecycle()
 
     val activeColor = CupertinoColors.brandPrimary
     val inactiveColor = CupertinoColors.systemGray
@@ -451,12 +646,38 @@ private fun CupertinoDockTabItem(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
     ) {
-        Icon(
-            imageVector = if (selected) selectedIcon else unselectedIcon,
-            contentDescription = title,
-            tint = if (selected) activeColor else inactiveColor,
-            modifier = Modifier.size(24.dp)
-        )
+        Box {
+            Icon(
+                imageVector = if (selected) selectedIcon else unselectedIcon,
+                contentDescription = title,
+                tint = if (selected) activeColor else inactiveColor,
+                modifier = Modifier.size(24.dp)
+            )
+            if (showLiveIndicator) {
+                val dotAlpha = if (reduceMotion) {
+                    1f
+                } else {
+                    val transition = rememberInfiniteTransition(label = "dock_live")
+                    transition.animateFloat(
+                        initialValue = 0.3f,
+                        targetValue = 1f,
+                        animationSpec = infiniteRepeatable(
+                            animation = tween(durationMillis = 900),
+                            repeatMode = RepeatMode.Reverse
+                        ),
+                        label = "dock_live_alpha"
+                    ).value
+                }
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .offset(x = 3.dp, y = (-2).dp)
+                        .size(8.dp)
+                        .border(1.5.dp, CupertinoColors.liquidGlassBar, CircleShape)
+                        .background(CupertinoColors.activeMint.copy(alpha = dotAlpha), CircleShape)
+                )
+            }
+        }
         Spacer(modifier = Modifier.height(3.dp))
         Text(
             text = title,
