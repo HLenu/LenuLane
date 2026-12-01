@@ -27,7 +27,9 @@ import net.steampp.wattkit.R
 import net.steampp.wattkit.proxy.AppSplitMode
 import net.steampp.wattkit.proxy.DoHResolver
 import net.steampp.wattkit.proxy.LocalProxyServer
+import net.steampp.wattkit.proxy.DailyUsageStore
 import net.steampp.wattkit.proxy.RoutingMode
+import net.steampp.wattkit.proxy.RuleHealth
 import net.steampp.wattkit.proxy.RuleManager
 import net.steampp.wattkit.proxy.TrafficTelemetry
 import androidx.core.app.NotificationCompat
@@ -75,6 +77,7 @@ class WattVpnService : VpnService() {
         private const val NOTIFICATION_ID = 1001
         private const val CHANNEL_ID = "wattkit_vpn_channel"
         private const val STOP_REQUEST_CODE = 1002
+        private const val RESTART_REQUEST_CODE = 1003
         private const val RUNNING_NOTIFICATION_MIN_INTERVAL_MS = 3000L
 
         private val _isRunning = MutableStateFlow(false)
@@ -211,6 +214,8 @@ class WattVpnService : VpnService() {
                 _startTime.value = System.currentTimeMillis()
                 _isRunning.value = true
                 _serviceStatus.value = STATUS_RUNNING
+                TrafficTelemetry.clearSpeedHistory()
+                TrafficTelemetry.attachUsageStore(DailyUsageStore(PrefsUsagePersistence(this)))
                 startTrafficMonitor()
                 updateNotification(force = true)
                 Log.i(tag, "WattKit VPN started cleanly with in-process TunPacketEngine ($mode)")
@@ -397,6 +402,8 @@ class WattVpnService : VpnService() {
                     setUnderlyingNetworks(arrayOf(net))
                     DoHResolver.clearCache()
                     dnsEngine.clearCache()
+                    // Learned split modes and failure streaks belong to the previous network.
+                    RuleHealth.onNetworkChanged()
                 }
                 cm.getLinkProperties(net)?.let { lp ->
                     dnsEngine.updateUpstreamServers(extractIpv4Dns(lp))
@@ -447,6 +454,8 @@ class WattVpnService : VpnService() {
             _isRunning.value = false
             trafficJob?.cancel()
             trafficJob = null
+            TrafficTelemetry.flushDailyUsage()
+            TrafficTelemetry.clearSpeedHistory()
             _startTime.value = 0L
             _rxSpeed.value = "0.0 KB/s"
             _txSpeed.value = "0.0 KB/s"
@@ -539,6 +548,8 @@ class WattVpnService : VpnService() {
 
                 _rxSpeed.value = formatSpeed(deltaRx)
                 _txSpeed.value = formatSpeed(deltaTx)
+                TrafficTelemetry.recordSpeedSample(deltaRx, deltaTx)
+                TrafficTelemetry.flushDailyUsage()
                 _dnsCacheHits.value = smartDnsEngine?.cacheHits?.get() ?: 0L
                 updateNotification(force = false)
 
@@ -610,9 +621,21 @@ class WattVpnService : VpnService() {
             .setOngoing(status != STATUS_FAILED)
             .setAutoCancel(status == STATUS_FAILED)
 
-        // Android controls Always-on VPN lifecycle; do not offer a manual disconnect action
+        // Android controls Always-on VPN lifecycle; do not offer manual disconnect/restart actions
         // for a service instance started by the system.
         if (!_isSystemManaged.value && status != STATUS_FAILED && status != STATUS_STOPPING) {
+            if (status == STATUS_RUNNING) {
+                val restartIntent = PendingIntent.getService(
+                    this,
+                    RESTART_REQUEST_CODE,
+                    Intent(this, WattVpnService::class.java).apply {
+                        action = ACTION_RESTART
+                        putExtra(EXTRA_APP_REQUEST, true)
+                    },
+                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                )
+                builder.addAction(R.drawable.ic_stat_lenulane, "重建隧道", restartIntent)
+            }
             val stopIntent = PendingIntent.getService(
                 this,
                 STOP_REQUEST_CODE,
