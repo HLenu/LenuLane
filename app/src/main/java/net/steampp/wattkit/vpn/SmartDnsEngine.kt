@@ -30,6 +30,7 @@ class SmartDnsEngine(
     private data class DnsCacheEntry(val wireResponse: ByteArray, val expiresAtMs: Long)
 
     private val cacheLock = Any()
+    private var networkGeneration = 0L
     private val wireCache = object : LinkedHashMap<DnsCacheKey, DnsCacheEntry>(128, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<DnsCacheKey, DnsCacheEntry>?): Boolean =
             size > MAX_DNS_CACHE_SIZE
@@ -46,11 +47,19 @@ class SmartDnsEngine(
 
     fun clearCache() {
         synchronized(cacheLock) {
-            wireCache.clear()
+            resetNetworkLocked()
         }
     }
 
-    fun updateUpstreamServers(physicalDnsAddresses: List<String>) {
+    private fun resetNetworkLocked() {
+        networkGeneration++
+        wireCache.clear()
+        lastGoodUpstream = null
+        DoHResolver.clearCache()
+        DnsPollutionRadar.onNetworkChanged()
+    }
+
+    fun updateUpstreamServers(physicalDnsAddresses: List<String>, networkChanged: Boolean = false) {
         val cleaned = mutableListOf<String>()
         val deferredFakeDns = mutableListOf<String>()
         for (addr in physicalDnsAddresses) {
@@ -69,15 +78,18 @@ class SmartDnsEngine(
         for (f in deferredFakeDns) {
             if (f !in cleaned) cleaned += f
         }
-        upstreamServers = cleaned
-        if (lastGoodUpstream !in cleaned) {
-            lastGoodUpstream = null
+        synchronized(cacheLock) {
+            if (upstreamServers == cleaned && !networkChanged) return
+            resetNetworkLocked()
+            upstreamServers = cleaned
         }
     }
 
     fun handleDnsQuery(queryBytes: ByteArray, length: Int): ByteArray? {
         val question = DnsPacketCodec.parseQuestion(queryBytes, length) ?: return null
-        val matchedRule = RuleManager.findMatchingRule(question.qName)
+        val matchedRule = if (question.qClass == DnsPacketCodec.CLASS_IN) {
+            RuleManager.findMatchingRule(question.qName)
+        } else null
 
         if (matchedRule != null) {
             when (question.qType) {
@@ -106,7 +118,8 @@ class SmartDnsEngine(
         }
 
         // Unmatched everyday domain: check in-memory wire cache first (0ms latency)
-        val isCacheable = question.qType == DnsPacketCodec.TYPE_A || question.qType == DnsPacketCodec.TYPE_AAAA
+        val isCacheable = question.qClass == DnsPacketCodec.CLASS_IN &&
+            (question.qType == DnsPacketCodec.TYPE_A || question.qType == DnsPacketCodec.TYPE_AAAA)
         val cacheKey = if (isCacheable) DnsCacheKey(question.qType, question.qName) else null
         if (cacheKey != null) {
             val now = System.currentTimeMillis()
@@ -123,32 +136,31 @@ class SmartDnsEngine(
             cacheMisses.incrementAndGet()
         }
 
-        val orderedServers = orderedUpstreamList()
+        val (generation, orderedServers) = synchronized(cacheLock) { networkGeneration to orderedUpstreamList() }
         val response = upstreamForwarder?.invoke(queryBytes, length, orderedServers)
-            ?: forwardToUpstream(queryBytes, length, orderedServers)
+            ?: forwardToUpstream(queryBytes, length, question, generation, orderedServers)
             ?: return null
+        if (!DnsPacketCodec.matchesResponse(question, response)) return null
 
-        val records = DnsPacketCodec.extractARecords(response, response.size)
-        for ((ipInt, _) in records) {
-            fakeIpPool.recordSnoopedIp(ipInt, question.qName)
-        }
-        if (question.qType == DnsPacketCodec.TYPE_A && records.isNotEmpty()) {
-            DnsPollutionRadar.observeResponse(
-                hostname = question.qName,
-                upstreamIps = records.map { DnsPacketCodec.ipIntToString(it.first) }
-            )
-        }
-
-        if (cacheKey != null && response.size >= 12) {
-            val rcode = response[3].toInt() and 0x0F
-            if (rcode == 0) {
-                val minTtl = records.minOfOrNull { it.second }?.coerceIn(30, 300) ?: DEFAULT_CACHE_TTL_SEC
-                synchronized(cacheLock) {
-                    wireCache[cacheKey] = DnsCacheEntry(
-                        wireResponse = response.copyOf(),
-                        expiresAtMs = System.currentTimeMillis() + minTtl * 1000L
-                    )
+        val records = DnsPacketCodec.extractARecords(response, answerHost = question.qName)
+        synchronized(cacheLock) {
+            if (generation != networkGeneration) return null
+            if (isCacheable && question.qType == DnsPacketCodec.TYPE_A && records.isNotEmpty()) {
+                for ((ipInt, _) in records) {
+                    fakeIpPool.recordSnoopedIp(ipInt, question.qName)
                 }
+                DnsPollutionRadar.observeResponse(
+                    hostname = question.qName,
+                    upstreamIps = records.map { DnsPacketCodec.ipIntToString(it.first) }
+                )
+            }
+
+            if (cacheKey != null && (response[2].toInt() and 0x02) == 0 && (response[3].toInt() and 0x0F) == 0) {
+                val minTtl = records.minOfOrNull { it.second }?.coerceIn(30, 300) ?: DEFAULT_CACHE_TTL_SEC
+                wireCache[cacheKey] = DnsCacheEntry(
+                    wireResponse = response.copyOf(),
+                    expiresAtMs = System.currentTimeMillis() + minTtl * 1000L
+                )
             }
         }
         return response
@@ -164,7 +176,13 @@ class SmartDnsEngine(
         }
     }
 
-    private fun forwardToUpstream(queryBytes: ByteArray, length: Int, ordered: List<String>): ByteArray? {
+    private fun forwardToUpstream(
+        queryBytes: ByteArray,
+        length: Int,
+        question: DnsQuestion,
+        generation: Long,
+        ordered: List<String>
+    ): ByteArray? {
         for (dnsIp in ordered) {
             var socket: DatagramSocket? = null
             try {
@@ -181,20 +199,18 @@ class SmartDnsEngine(
                     socket.soTimeout = remaining
                     val recvPkt = DatagramPacket(recvBuf, recvBuf.size)
                     socket.receive(recvPkt)
-                    if (recvPkt.length >= 12 &&
-                        recvPkt.address == target &&
-                        recvPkt.port == 53 &&
-                        (recvBuf[2].toInt() and 0x80) != 0 &&
-                        recvBuf[0] == queryBytes[0] &&
-                        recvBuf[1] == queryBytes[1]
+                    if (recvPkt.address == target && recvPkt.port == 53 &&
+                        DnsPacketCodec.matchesResponse(question, recvBuf, recvPkt.length)
                     ) {
-                        lastGoodUpstream = dnsIp
+                        synchronized(cacheLock) {
+                            if (generation == networkGeneration) lastGoodUpstream = dnsIp
+                        }
                         return recvBuf.copyOf(recvPkt.length)
                     }
                 }
             } catch (_: Exception) {
-                if (lastGoodUpstream == dnsIp) {
-                    lastGoodUpstream = null
+                synchronized(cacheLock) {
+                    if (generation == networkGeneration && lastGoodUpstream == dnsIp) lastGoodUpstream = null
                 }
             } finally {
                 try { socket?.close() } catch (_: Exception) {}

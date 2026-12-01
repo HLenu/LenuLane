@@ -114,6 +114,7 @@ object DoHResolver {
 
     private data class CachedEntry(
         val ips: List<String>,
+        val dohIps: List<String>,
         val source: String,
         val ttlSeconds: Int,
         val expiresAtMs: Long
@@ -124,6 +125,8 @@ object DoHResolver {
     private const val MAX_IP_SCORES = 2048
 
     private val cache = ConcurrentHashMap<String, CachedEntry>()
+    private val cacheGenerationLock = Any()
+    private var cacheGeneration = 0L
     private val domainLocks = Array(LOCK_STRIPES) { Any() }
     private val ipScores = ConcurrentHashMap<String, Long>()
     private val prefetchScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
@@ -203,9 +206,12 @@ object DoHResolver {
     }
 
     fun clearCache() {
-        cache.clear()
-        ipScores.clear()
-        cloudflareFallbackCooldownUntilMs = 0L
+        synchronized(cacheGenerationLock) {
+            cacheGeneration++
+            cache.clear()
+            ipScores.clear()
+            cloudflareFallbackCooldownUntilMs = 0L
+        }
     }
 
     private fun lockForDomain(clean: String): Any =
@@ -257,7 +263,7 @@ object DoHResolver {
         if (clean.isEmpty()) return emptyList()
         val cached = cache[clean] ?: return emptyList()
         if (System.currentTimeMillis() >= cached.expiresAtMs) return emptyList()
-        return cached.ips.map { ResolvedDnsResult(it, cached.source, cached.ttlSeconds) }
+        return cached.dohIps.map { ResolvedDnsResult(it, cached.source, cached.ttlSeconds) }
     }
 
     fun resolveCandidates(hostname: String): List<ResolvedDnsResult> {
@@ -285,6 +291,7 @@ object DoHResolver {
                 return cached.ips.map { ResolvedDnsResult(it, cached.source, cached.ttlSeconds) }
             }
 
+            val generation = synchronized(cacheGenerationLock) { cacheGeneration }
             val edgePool = findFallbackIps(clean).orEmpty()
             var pickedSource = ""
             var pickedTtl = 120
@@ -319,6 +326,7 @@ object DoHResolver {
                 }
             }
 
+            val dohIps = discoveredIps.toList()
             // 3. Protected UDP/53 query to clean domestic resolvers
             if (discoveredIps.isEmpty()) {
                 for (udpDns in listOf("223.5.5.5", "119.29.29.29")) {
@@ -338,7 +346,9 @@ object DoHResolver {
             // Merge verified CDN Edge fallback IPs after live DoH IPs and sort by EWMA health score
             val mergedList = mergeAndRankCandidates(clean, discoveredIps, edgePool)
             if (mergedList.isEmpty()) return emptyList()
-            cacheResult(clean, mergedList, pickedSource, pickedTtl)
+            synchronized(cacheGenerationLock) {
+                if (generation == cacheGeneration) cacheResult(clean, mergedList, dohIps, pickedSource, pickedTtl)
+            }
             return mergedList.map { ResolvedDnsResult(it, pickedSource, pickedTtl) }
         }
     }
@@ -423,7 +433,7 @@ object DoHResolver {
         return null
     }
 
-    private fun cacheResult(host: String, ips: List<String>, source: String, ttlSeconds: Int) {
+    private fun cacheResult(host: String, ips: List<String>, dohIps: List<String>, source: String, ttlSeconds: Int) {
         val now = System.currentTimeMillis()
         if (cache.size >= MAX_CACHE_ENTRIES && !cache.containsKey(host)) {
             cache.entries.removeIf { now >= it.value.expiresAtMs }
@@ -434,6 +444,7 @@ object DoHResolver {
         val ttlMs = ttlSeconds.coerceIn(30, 600) * 1000L
         cache[host] = CachedEntry(
             ips = ips,
+            dohIps = dohIps,
             source = source,
             ttlSeconds = ttlSeconds,
             expiresAtMs = now + ttlMs

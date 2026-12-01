@@ -1,7 +1,6 @@
 package net.steampp.wattkit.ui.cupertino
 
 import android.content.Context
-import android.provider.Settings
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
@@ -37,10 +36,6 @@ object AppAppearance {
     private val _vpnConsentExplained = MutableStateFlow(false)
     val vpnConsentExplained = _vpnConsentExplained.asStateFlow()
 
-    /** True when the system animation scale is off ("remove animations"); infinite loops should render statically. */
-    private val _reduceMotion = MutableStateFlow(false)
-    val reduceMotion = _reduceMotion.asStateFlow()
-
     fun initialize(context: Context) {
         val appContext = context.applicationContext
         val sp = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -53,7 +48,6 @@ object AppAppearance {
         }
         _onboardingCompleted.value = sp.getBoolean(KEY_ONBOARDING_COMPLETED, true)
         _vpnConsentExplained.value = sp.getBoolean(KEY_VPN_CONSENT_EXPLAINED, false)
-        _reduceMotion.value = readReduceMotion(appContext)
     }
 
     private fun wasUpdatedInPlace(appContext: Context): Boolean = try {
@@ -63,16 +57,6 @@ object AppAppearance {
     } catch (e: Exception) {
         // Unknown install history: do not gate the user behind a wizard.
         true
-    }
-
-    private fun readReduceMotion(appContext: Context): Boolean = try {
-        Settings.Global.getFloat(
-            appContext.contentResolver,
-            Settings.Global.ANIMATOR_DURATION_SCALE,
-            1f
-        ) == 0f
-    } catch (e: Exception) {
-        false
     }
 
     fun setThemeMode(context: Context, mode: ThemeMode) {

@@ -23,8 +23,6 @@ object CupertinoTokens {
         val accessoryGap = 8.dp
         val subtitleGap = 2.dp
         val pageSubtitleGap = 3.dp
-        val pillHorizontal = 14.dp
-        val pillVertical = 7.dp
     }
 
     object Radius {
@@ -32,19 +30,15 @@ object CupertinoTokens {
         val medium = 10.dp
         val large = 12.dp
         val extraLarge = 16.dp
-        val sheet = 28.dp
+        val sheet = 16.dp
         val pill = 32.dp
     }
 
     object Size {
         val iconContainer = 30.dp
         val icon = 18.dp
-        val searchFieldHeight = 36.dp
+        val searchFieldHeight = 48.dp
         val sheetActionMinHeight = 48.dp
-        val switchWidth = 51.dp
-        val switchHeight = 31.dp
-        val switchThumb = 27.dp
-        val switchPressedThumb = 31.dp
     }
 
     object Typography {

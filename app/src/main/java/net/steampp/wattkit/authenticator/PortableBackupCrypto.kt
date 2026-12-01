@@ -1,6 +1,7 @@
 package net.steampp.wattkit.authenticator
 
 import java.nio.ByteBuffer
+import java.nio.CharBuffer
 import java.security.SecureRandom
 import javax.crypto.Cipher
 import javax.crypto.Mac
@@ -17,26 +18,33 @@ import javax.crypto.spec.SecretKeySpec
 object PortableBackupCrypto {
     private val MAGIC = byteArrayOf(0x4c, 0x4e, 0x42, 0x4b) // LNBK
     private const val VERSION = 1
-    private const val ITERATIONS = 210_000
-    private const val MIN_PASSPHRASE_LENGTH = 10
+    private const val MIN_ACCEPTED_ITERATIONS = 210_000
+    private const val ITERATIONS = 600_000
+    const val MIN_PASSPHRASE_LENGTH = 10
     private const val SALT_SIZE = 16
     private const val IV_SIZE = 12
     private const val TAG_BITS = 128
     private const val HEADER_SIZE = 4 + 1 + 4 + SALT_SIZE + IV_SIZE
     private const val MAX_ACCEPTED_ITERATIONS = 1_000_000
+    const val MAX_FILE_BYTES = 2 * 1024 * 1024
+    private const val OVERHEAD = HEADER_SIZE + TAG_BITS / 8
+    private val random = SecureRandom()
+
+    class BackupTooLargeException : IllegalArgumentException()
 
     fun isBackupFile(data: ByteArray): Boolean {
-        if (data.size < HEADER_SIZE + TAG_BITS / 8) return false
+        if (data.size < MAGIC.size) return false
         return MAGIC.indices.all { data[it] == MAGIC[it] }
     }
 
     fun encrypt(plainText: ByteArray, passphrase: CharArray): ByteArray {
+        if (plainText.size > MAX_FILE_BYTES - OVERHEAD) throw BackupTooLargeException()
         require(passphrase.size >= MIN_PASSPHRASE_LENGTH) {
             "Backup passphrase must contain at least $MIN_PASSPHRASE_LENGTH characters"
         }
 
-        val salt = ByteArray(SALT_SIZE).also(SecureRandom()::nextBytes)
-        val iv = ByteArray(IV_SIZE).also(SecureRandom()::nextBytes)
+        val salt = ByteArray(SALT_SIZE).also(random::nextBytes)
+        val iv = ByteArray(IV_SIZE).also(random::nextBytes)
         val header = ByteBuffer.allocate(HEADER_SIZE)
             .put(MAGIC)
             .put(VERSION.toByte())
@@ -58,7 +66,8 @@ object PortableBackupCrypto {
     }
 
     fun decrypt(data: ByteArray, passphrase: CharArray): ByteArray? {
-        if (!isBackupFile(data) || passphrase.size < MIN_PASSPHRASE_LENGTH) return null
+        if (data.size !in OVERHEAD..MAX_FILE_BYTES || !isBackupFile(data) ||
+            passphrase.size < MIN_PASSPHRASE_LENGTH) return null
         return try {
             val buffer = ByteBuffer.wrap(data)
             val magic = ByteArray(MAGIC.size).also { buffer.get(it) }
@@ -66,7 +75,7 @@ object PortableBackupCrypto {
             val version = buffer.get().toInt() and 0xff
             if (version != VERSION) return null
             val iterations = buffer.int
-            if (iterations !in ITERATIONS..MAX_ACCEPTED_ITERATIONS) return null
+            if (iterations !in MIN_ACCEPTED_ITERATIONS..MAX_ACCEPTED_ITERATIONS) return null
             val salt = ByteArray(SALT_SIZE).also { buffer.get(it) }
             val iv = ByteArray(IV_SIZE).also { buffer.get(it) }
             val header = data.copyOfRange(0, HEADER_SIZE)
@@ -89,27 +98,38 @@ object PortableBackupCrypto {
     }
 
     private fun deriveKey(passphrase: CharArray, salt: ByteArray, iterations: Int): ByteArray {
-        val passwordBytes = String(passphrase).toByteArray(Charsets.UTF_8)
+        val encoded = Charsets.UTF_8.encode(CharBuffer.wrap(passphrase))
+        val passwordBytes = ByteArray(encoded.remaining()).also { encoded.get(it) }
+        if (encoded.hasArray()) encoded.array().fill(0)
         val mac = Mac.getInstance("HmacSHA256")
-        mac.init(SecretKeySpec(passwordBytes, "HmacSHA256"))
+        try {
+            mac.init(SecretKeySpec(passwordBytes, "HmacSHA256"))
+        } finally {
+            passwordBytes.fill(0)
+        }
         val blockInput = ByteArray(salt.size + 4)
         System.arraycopy(salt, 0, blockInput, 0, salt.size)
         blockInput[blockInput.lastIndex] = 1 // PBKDF2 block index 1, big-endian
 
         var u = mac.doFinal(blockInput)
+        var next = ByteArray(u.size)
         val result = u.copyOf()
         try {
             repeat(iterations - 1) {
-                u = mac.doFinal(u)
+                mac.update(u)
+                mac.doFinal(next, 0)
+                val previous = u
+                u = next
+                next = previous
                 for (index in result.indices) {
                     result[index] = (result[index].toInt() xor u[index].toInt()).toByte()
                 }
             }
             return result
         } finally {
-            passwordBytes.fill(0)
             blockInput.fill(0)
             u.fill(0)
+            next.fill(0)
         }
     }
 }

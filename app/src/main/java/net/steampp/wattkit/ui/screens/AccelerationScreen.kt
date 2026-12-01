@@ -284,8 +284,8 @@ fun AccelerationScreen(
                                         val tunChanged = prevRouting != profile.routingMode ||
                                             (!profile.isBuiltIn && (prevAppSplit != profile.appSplitMode || prevPkgs != profile.selectedPackages))
                                         if (isVpnRunning && tunChanged) {
-                                            onRestartVpn()
-                                            showNotice("已切换到「${profile.name}」并重建隧道")
+                                            if (!isSystemManaged) onRestartVpn()
+                                            showNotice(if (isSystemManaged) "已保存「${profile.name}」，路由设置在系统重新连接后生效" else "已切换到「${profile.name}」，正在重建隧道")
                                         } else {
                                             showNotice("已切换到「${profile.name}」场景")
                                         }
@@ -359,8 +359,8 @@ fun AccelerationScreen(
                                             if (routingMode != mode) {
                                                 RuleManager.setRoutingMode(mode)
                                                 if (isVpnRunning) {
-                                                    onRestartVpn()
-                                                    showNotice("已切换为 ${mode.displayName} 并重建隧道")
+                                                    if (!isSystemManaged) onRestartVpn()
+                                                    showNotice(if (isSystemManaged) "路由模式已保存，系统重新连接后生效" else "已保存路由模式，正在重建隧道")
                                                 } else {
                                                     showNotice("已切换为 ${mode.displayName}")
                                                 }
@@ -638,7 +638,7 @@ fun AccelerationScreen(
         }
 
         item {
-            Spacer(modifier = Modifier.height(120.dp))
+            Spacer(modifier = Modifier.height(20.dp))
         }
     }
 
@@ -1065,8 +1065,8 @@ fun AccelerationScreen(
                 RuleManager.setAppSplitConfig(mode, selected)
                 showAppSplitDialog = false
                 if (isVpnRunning) {
-                    onRestartVpn()
-                    showNotice("已应用分应用策略并重建隧道")
+                    if (!isSystemManaged) onRestartVpn()
+                    showNotice(if (isSystemManaged) "分应用策略已保存，系统重新连接后生效" else "已保存分应用策略，正在重建隧道")
                 } else {
                     showNotice("已保存分应用策略")
                 }
@@ -1423,7 +1423,10 @@ private fun FullScreenAppSplitPicker(
                         color = CupertinoColors.label,
                         modifier = Modifier.weight(1f)
                     )
-                    TextButton(onClick = { onApply(mode, selectedSet) }) {
+                    TextButton(
+                        onClick = { onApply(mode, selectedSet) },
+                        enabled = mode != AppSplitMode.ONLY_SELECTED || installedApps.any { it.packageName in selectedSet }
+                    ) {
                         Text(
                             text = if (mode == AppSplitMode.ALL_APPS) "保存" else "应用 (${selectedSet.size})",
                             color = CupertinoColors.brandPrimary,
@@ -1676,6 +1679,7 @@ private fun drawableToImageBitmap(drawable: Drawable): ImageBitmap? {
     }
 }
 
+@Composable
 private fun healthDotColor(level: RuleHealthLevel): Color = when (level) {
     RuleHealthLevel.GOOD -> CupertinoColors.systemGreen
     RuleHealthLevel.DEGRADED -> CupertinoColors.systemOrange
@@ -1689,6 +1693,7 @@ private fun formatBytes(bytes: Long): String = when {
     else -> String.format(Locale.US, "%.2fMB", bytes / (1024.0 * 1024.0))
 }
 
+@Composable
 private fun getRuleIconAndColor(category: RuleCategory): Pair<ImageVector, Color> {
     return when (category) {
         RuleCategory.STEAM -> Pair(Icons.Default.SportsEsports, CupertinoColors.brandPrimary)

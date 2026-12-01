@@ -1,26 +1,21 @@
 package net.steampp.wattkit.ui.screens
 
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.spring
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -29,7 +24,6 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.scale
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -37,10 +31,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -53,14 +44,16 @@ import kotlinx.coroutines.launch
 import net.steampp.wattkit.R
 import net.steampp.wattkit.proxy.*
 import net.steampp.wattkit.ui.UiIntents
-import net.steampp.wattkit.ui.cupertino.AppAppearance
 import net.steampp.wattkit.ui.cupertino.CupertinoColors
+import net.steampp.wattkit.ui.cupertino.CupertinoCell
+import net.steampp.wattkit.ui.cupertino.CupertinoSection
 import net.steampp.wattkit.ui.cupertino.LaneBottomSheet
 import net.steampp.wattkit.ui.cupertino.LaneInlineNotice
 import net.steampp.wattkit.ui.cupertino.LaneSheetAction
 import net.steampp.wattkit.vpn.WattVpnService
 import java.util.Locale
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun HomeScreen(
     isVpnRunning: Boolean,
@@ -68,7 +61,6 @@ fun HomeScreen(
     onNavigateToTab: (Int) -> Unit,
     onOpenPreferences: () -> Unit
 ) {
-    val haptic = LocalHapticFeedback.current
     val coroutineScope = rememberCoroutineScope()
     val dnsPollutionAlerts by DnsPollutionRadar.alerts.collectAsStateWithLifecycle()
     val liveDownloadSpeed by WattVpnService.rxSpeed.collectAsStateWithLifecycle()
@@ -77,8 +69,8 @@ fun HomeScreen(
     val networkStatus by WattVpnService.networkStatus.collectAsStateWithLifecycle()
     val serviceStatus by WattVpnService.serviceStatus.collectAsStateWithLifecycle()
     val isSystemManaged by WattVpnService.isSystemManaged.collectAsStateWithLifecycle()
+    val blocksNonVpnTraffic by WattVpnService.blocksNonVpnTraffic.collectAsStateWithLifecycle()
     val lastFailureReason by WattVpnService.lastFailureReason.collectAsStateWithLifecycle()
-    val reduceMotion by AppAppearance.reduceMotion.collectAsStateWithLifecycle()
     val isTransitioning = WattVpnService.isTransitioningStatus(serviceStatus)
     val isFailed = !isVpnRunning && serviceStatus == WattVpnService.STATUS_FAILED
 
@@ -89,7 +81,6 @@ fun HomeScreen(
     val profiles by RuleManager.profiles.collectAsStateWithLifecycle()
     val activeProfileId by RuleManager.activeProfileId.collectAsStateWithLifecycle()
     val totalHits by TrafficTelemetry.totalHits.collectAsStateWithLifecycle()
-    val activeConns by TrafficTelemetry.activeConnectionCount.collectAsStateWithLifecycle()
     val recentConnections by TrafficTelemetry.recentConnections.collectAsStateWithLifecycle()
     val speedHistory by TrafficTelemetry.speedHistory.collectAsStateWithLifecycle()
     val dailyUsage by TrafficTelemetry.dailyUsage.collectAsStateWithLifecycle()
@@ -153,15 +144,11 @@ fun HomeScreen(
 
     fun addDnsSuggestionRule(alert: DnsPollutionAlert) {
         val existing = RuleManager.snapshotRules().firstOrNull { rule ->
-            rule.domains.any { rawPattern ->
-                val pattern = rawPattern.lowercase().trim().trimEnd('.').removePrefix("*.")
-                pattern.isNotEmpty() && (
-                    alert.host.equals(pattern, ignoreCase = true) ||
-                        alert.host.endsWith(".$pattern", ignoreCase = true)
-                )
-            }
+            rule.domains.singleOrNull()?.trim()?.trimEnd('.')?.equals(alert.host, ignoreCase = true) == true
         }
-        val saved = if (existing != null) {
+        val saved = if (RuleManager.findMatchingRule(alert.host) != null) {
+            true
+        } else if (existing != null) {
             RuleManager.setRuleEnabled(existing.id, true)
             true
         } else {
@@ -221,7 +208,7 @@ fun HomeScreen(
                 ) {
                     Image(
                         painter = painterResource(id = R.drawable.ic_lenulane_logo),
-                        contentDescription = "LenuLane",
+                        contentDescription = null,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize()
                     )
@@ -235,17 +222,15 @@ fun HomeScreen(
                         color = CupertinoColors.label,
                         letterSpacing = (-0.5).sp
                     )
-                    Text(
-                        text = if (isVpnRunning) {
-                            "${activeProfileName ?: "自定义规则"} · ${dohProvider.displayName.substringBefore(" ")}"
-                        } else {
-                            "免 Root 轻量加速与 Steam 令牌"
-                        },
-                        fontSize = 12.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        color = CupertinoColors.secondaryLabel
-                    )
+                    if (isVpnRunning) {
+                        Text(
+                            text = "${activeProfileName ?: "自定义规则"} · ${dohProvider.displayName.substringBefore(" ")}",
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            color = CupertinoColors.secondaryLabel
+                        )
+                    }
                 }
                 IconButton(onClick = onOpenPreferences) {
                     Icon(
@@ -259,212 +244,92 @@ fun HomeScreen(
             Spacer(modifier = Modifier.height(10.dp))
         }
 
-        // Master Service Card
         item {
+            val title = when {
+                isTransitioning -> serviceStatus
+                isVpnRunning && isSystemManaged -> "系统正在管理 VPN"
+                isVpnRunning -> "加速已开启"
+                isFailed -> "隧道启动失败"
+                else -> "网站加速已关闭"
+            }
+            val detail = when {
+                isTransitioning -> null
+                isVpnRunning -> networkStatus
+                isFailed -> lastFailureReason.ifBlank { "请检查网络和 VPN 授权后重试。" }
+                else -> "通过本地 VPN 加速已启用的规则。"
+            }
             Surface(
-                shape = RoundedCornerShape(20.dp),
+                modifier = Modifier.fillMaxWidth(),
+                shape = MaterialTheme.shapes.large,
                 color = CupertinoColors.secondarySystemGroupedBackground,
-                border = BorderStroke(0.5.dp, CupertinoColors.cardBorder),
-                modifier = Modifier.fillMaxWidth()
+                border = BorderStroke(1.dp, CupertinoColors.separator)
             ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(20.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .background(
-                                    when {
-                                        isVpnRunning || isTransitioning -> CupertinoColors.brandContainer
-                                        isFailed -> CupertinoColors.systemRed.copy(alpha = 0.14f)
-                                        else -> CupertinoColors.systemGroupedBackground
-                                    }
-                                )
-                                .padding(horizontal = 10.dp, vertical = 5.dp)
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(7.dp)
-                                    .clip(CircleShape)
-                                    .background(
-                                        when {
-                                            isVpnRunning || isTransitioning -> CupertinoColors.brandPrimary
-                                            isFailed -> CupertinoColors.systemRed
-                                            else -> CupertinoColors.systemGray
-                                        }
-                                    )
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = when {
-                                    isVpnRunning && isSystemManaged -> "系统始终开启 · 运行中"
-                                    isVpnRunning -> "加速运行中"
-                                    isTransitioning -> serviceStatus
-                                    isFailed -> "启动失败"
-                                    else -> "待命中"
-                                },
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = when {
-                                    isVpnRunning || isTransitioning -> CupertinoColors.brandOnContainer
-                                    isFailed -> CupertinoColors.systemRed
-                                    else -> CupertinoColors.secondaryLabel
-                                }
-                            )
-                        }
-
-                        if (isVpnRunning) {
-                            Text(
-                                text = networkStatus,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = CupertinoColors.brandPrimary
-                            )
-                        }
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(title, style = MaterialTheme.typography.headlineSmall, color = CupertinoColors.label)
+                    detail?.let {
+                        Text(it, style = MaterialTheme.typography.bodyMedium,
+                            color = if (isFailed) CupertinoColors.systemRed else CupertinoColors.secondaryLabel)
                     }
-
-                    Spacer(modifier = Modifier.height(14.dp))
-
-                    Text(
-                        text = when {
-                            isVpnRunning && isSystemManaged -> "系统始终开启管理中"
-                            isVpnRunning -> "双路径加速已开启"
-                            isTransitioning -> "$serviceStatus…"
-                            isFailed -> "隧道启动失败"
-                            else -> "一键开启网站加速"
-                        },
-                        fontSize = 24.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = CupertinoColors.label
-                    )
-
-                    Spacer(modifier = Modifier.height(4.dp))
-
-                    Text(
-                        text = when {
-                            isVpnRunning ->
-                                "已启用 $enabledRuleCount/$totalRuleCount 组规则 · 活跃连接 $activeConns · 其他应用不受影响"
-                            isFailed && lastFailureReason.isNotBlank() ->
-                                lastFailureReason
-                            isTransitioning ->
-                                "正在切换本地加速隧道，请稍候…"
-                            else ->
-                                "Steam 社区、Pixiv、GitHub 打不开时一键开启，微信和日常国内网站始终直连不受影响。"
-                        },
-                        fontSize = 13.sp,
-                        color = if (isFailed) CupertinoColors.systemRed else CupertinoColors.secondaryLabel,
-                        lineHeight = 19.sp
-                    )
-
-                    if (autoSwitchedModes.isNotEmpty() && isVpnRunning) {
-                        Spacer(modifier = Modifier.height(8.dp))
-                        val firstEntry = autoSwitchedModes.entries.first()
-                        val ruleName = RuleManager.allRules.firstOrNull { it.id == firstEntry.key }?.name ?: firstEntry.key
-                        Text(
-                            text = "已为 $ruleName 自动优先采用 ${firstEntry.value.badge}",
-                            fontSize = 11.sp,
-                            color = CupertinoColors.brandPrimary
-                        )
+                    if (isVpnRunning && blocksNonVpnTraffic) {
+                        Text("系统已阻止 VPN 之外的连接，被排除的应用可能无法联网。",
+                            style = MaterialTheme.typography.bodyMedium, color = CupertinoColors.secondaryLabel)
                     }
-
-                    Spacer(modifier = Modifier.height(14.dp))
-
-                    // Lane Flow + 60s Sparkline
-                    LaneFlowCard(
-                        isVpnRunning = isVpnRunning,
-                        reduceMotion = reduceMotion,
-                        acceleratedCount = acceleratedRecent.size,
-                        directCount = directRecent.size,
-                        acceleratedActive = acceleratedRecent.count { it.status == "ACTIVE" },
-                        directActive = directRecent.count { it.status == "ACTIVE" },
-                        acceleratedBytes = acceleratedRecentBytes,
-                        directBytes = directRecentBytes,
-                        totalRecent = recentConnections.size,
-                        acceleratedLabel = "${activeProfileName ?: "$enabledRuleCount 组规则"} · ${dohProvider.displayName.substringBefore(" ")}",
-                        directLabel = if (routingMode == RoutingMode.SMART_SPLIT) appScopeLabel else "未命中规则流量",
-                        speedHistory = speedHistory
-                    )
-
-                    Spacer(modifier = Modifier.height(14.dp))
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        TelemetryStatColumn("运行时间", formattedDuration)
-                        TelemetryStatColumn("本次命中", "$totalHits 次")
-                        TelemetryStatColumn("下载", if (isVpnRunning) liveDownloadSpeed else "0 B/s")
-                        TelemetryStatColumn("上传", if (isVpnRunning) liveUploadSpeed else "0 B/s")
+                    if (isVpnRunning && autoSwitchedModes.isNotEmpty()) {
+                        val first = autoSwitchedModes.entries.first()
+                        val name = RuleManager.allRules.firstOrNull { it.id == first.key }?.name ?: first.key
+                        Text("$name 已优先采用 ${first.value.badge}", color = CupertinoColors.secondaryLabel, fontSize = 12.sp)
                     }
-
-                    Spacer(modifier = Modifier.height(18.dp))
-
-                    val interactionSource = remember { MutableInteractionSource() }
-                    val isPressed by interactionSource.collectIsPressedAsState()
-                    val buttonScale by animateFloatAsState(
-                        targetValue = if (isPressed) 0.96f else 1.0f,
-                        animationSpec = spring(dampingRatio = 0.8f, stiffness = 400f),
-                        label = "btn_scale"
-                    )
-
-                    Surface(
-                        shape = RoundedCornerShape(16.dp),
-                        color = if (isVpnRunning || isTransitioning) CupertinoColors.brandContainer else CupertinoColors.brandPrimary,
-                        border = if (isVpnRunning || isTransitioning) BorderStroke(1.dp, CupertinoColors.brandSecondary) else null,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 50.dp)
-                            .scale(buttonScale)
-                            .clickable(
-                                interactionSource = interactionSource,
-                                indication = null,
-                                enabled = !isTransitioning,
-                                onClick = {
-                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    onToggleVpn()
-                                }
-                            )
+                    Spacer(Modifier.height(4.dp))
+                    Button(
+                        onClick = onToggleVpn,
+                        enabled = !isTransitioning,
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                        shape = MaterialTheme.shapes.medium,
+                        colors = if (isVpnRunning) ButtonDefaults.buttonColors(
+                            containerColor = CupertinoColors.brandContainer,
+                            contentColor = CupertinoColors.brandOnContainer
+                        ) else ButtonDefaults.buttonColors()
                     ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 13.dp, horizontal = 16.dp),
-                            horizontalArrangement = Arrangement.Center,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Icon(
-                                imageVector = if (isVpnRunning && isSystemManaged) Icons.Default.Settings else Icons.Default.PowerSettingsNew,
-                                contentDescription = null,
-                                tint = if (isVpnRunning || isTransitioning) CupertinoColors.brandOnContainer else CupertinoColors.onBrandPrimary,
-                                modifier = Modifier.size(20.dp)
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = when {
-                                    isTransitioning -> "$serviceStatus…"
-                                    isVpnRunning && isSystemManaged -> "在系统设置中管理 VPN"
-                                    isVpnRunning -> "停止加速"
-                                    isFailed -> "重试开启加速"
-                                    else -> "开启加速"
-                                },
-                                fontSize = 16.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = if (isVpnRunning || isTransitioning) CupertinoColors.brandOnContainer else CupertinoColors.onBrandPrimary
-                            )
-                        }
+                        Text(when {
+                            isTransitioning -> "请稍候"
+                            isVpnRunning && isSystemManaged -> "打开系统 VPN 设置"
+                            isVpnRunning -> "停止加速"
+                            isFailed -> "重试"
+                            else -> "开启加速"
+                        })
                     }
                 }
             }
+            Spacer(Modifier.height(20.dp))
+        }
 
-            Spacer(modifier = Modifier.height(16.dp))
+        if (isVpnRunning) {
+            item {
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(18.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    TelemetryStatColumn("运行时间", formattedDuration)
+                    TelemetryStatColumn("本次命中", "$totalHits 次")
+                    TelemetryStatColumn("下载", liveDownloadSpeed)
+                    TelemetryStatColumn("上传", liveUploadSpeed)
+                }
+                Spacer(Modifier.height(16.dp))
+                LaneFlowSummary(
+                    acceleratedCount = acceleratedRecent.size,
+                    directCount = directRecent.size,
+                    acceleratedActive = acceleratedRecent.count { it.status == "ACTIVE" },
+                    directActive = directRecent.count { it.status == "ACTIVE" },
+                    acceleratedBytes = acceleratedRecentBytes,
+                    directBytes = directRecentBytes,
+                    totalRecent = recentConnections.size,
+                    acceleratedLabel = activeProfileName ?: "$enabledRuleCount 组规则",
+                    directLabel = if (routingMode == RoutingMode.SMART_SPLIT) appScopeLabel else "未命中规则流量",
+                    speedHistory = speedHistory
+                )
+                Spacer(Modifier.height(16.dp))
+            }
         }
 
         // Today's Usage Report Card (B9 / C10)
@@ -519,171 +384,90 @@ fun HomeScreen(
             }
         }
 
-        // Passive DNS pollution radar suggestions
         if (dnsPollutionAlerts.isNotEmpty()) {
             item {
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    dnsPollutionAlerts.forEach { alert ->
-                        Surface(
-                            shape = RoundedCornerShape(16.dp),
-                            color = CupertinoColors.secondarySystemGroupedBackground,
-                            border = BorderStroke(0.5.dp, CupertinoColors.cardBorder),
-                            modifier = Modifier.fillMaxWidth()
+                CupertinoSection(title = "DNS 雷达", footer = "仅在本机对比已有 DNS 结果。") {
+                    dnsPollutionAlerts.forEachIndexed { index, alert ->
+                        if (index > 0) HorizontalDivider(color = CupertinoColors.separator)
+                        Column(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
-                            Column(modifier = Modifier.padding(14.dp)) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Icon(
-                                        imageVector = Icons.Default.Warning,
-                                        contentDescription = null,
-                                        tint = CupertinoColors.systemOrange,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(7.dp))
-                                    Text(
-                                        text = "检测到疑似 DNS 异常",
-                                        fontSize = 13.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = CupertinoColors.label
-                                    )
-                                }
-                                Spacer(modifier = Modifier.height(7.dp))
-                                Text(
-                                    text = alert.host,
-                                    fontSize = 16.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = CupertinoColors.label
-                                )
-                                Spacer(modifier = Modifier.height(4.dp))
-                                Text(
-                                    text = alert.reason,
-                                    fontSize = 12.sp,
-                                    lineHeight = 17.sp,
-                                    color = CupertinoColors.secondaryLabel
-                                )
-                                Spacer(modifier = Modifier.height(6.dp))
-                                Text(
-                                    text = "上游返回：${alert.observedIps.joinToString()} · 已观察 ${alert.occurrences} 次（仅本地检测，不上传域名）",
-                                    fontSize = 10.sp,
-                                    lineHeight = 14.sp,
-                                    color = CupertinoColors.tertiaryLabel
-                                )
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.End,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    TextButton(onClick = { DnsPollutionRadar.dismiss(alert.host) }) {
-                                        Text("忽略", color = CupertinoColors.secondaryLabel)
-                                    }
-                                    TextButton(
-                                        onClick = {
-                                            NetworkDiagnostics.requestUrlDiagnosis(alert.host)
-                                            onNavigateToTab(3)
-                                        }
-                                    ) {
-                                        Text("诊断", color = CupertinoColors.systemBlue)
-                                    }
-                                    TextButton(onClick = { addDnsSuggestionRule(alert) }) {
-                                        Text("加入加速", color = CupertinoColors.brandPrimary, fontWeight = FontWeight.Bold)
-                                    }
+                            Text(alert.host, style = MaterialTheme.typography.titleMedium, color = CupertinoColors.label)
+                            Text(alert.reason, style = MaterialTheme.typography.bodySmall, color = CupertinoColors.secondaryLabel)
+                            Text(
+                                "${alert.occurrences} 次 · ${alert.observedIps.joinToString()}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = CupertinoColors.tertiaryLabel
+                            )
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                TextButton(onClick = {
+                                    NetworkDiagnostics.requestUrlDiagnosis(alert.host)
+                                    onNavigateToTab(3)
+                                }) { Text("运行诊断") }
+                                TextButton(onClick = { addDnsSuggestionRule(alert) }) { Text("加入加速") }
+                                TextButton(onClick = { DnsPollutionRadar.dismiss(alert.host) }) {
+                                    Text("忽略", color = CupertinoColors.secondaryLabel)
                                 }
                             }
                         }
                     }
                 }
-                Spacer(modifier = Modifier.height(16.dp))
             }
         }
 
-        // Section: Actionable Shortcuts (A9 — 4 distinct one-step actions)
         item {
-            Text(
-                text = "快捷操作",
-                fontSize = 18.sp,
-                fontWeight = FontWeight.Bold,
-                color = CupertinoColors.label,
-                modifier = Modifier.padding(start = 4.dp, bottom = 10.dp)
-            )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                ShortcutCard(
-                    title = if (isBenchmarkingDoh) "测速中..." else "DNS 测速优选",
-                    subtitle = "当前 ${dohProvider.displayName.substringBefore(" ")}",
+            CupertinoSection(title = "快捷操作", containerColor = CupertinoColors.systemGroupedBackground) {
+                CupertinoCell(
+                    title = if (isBenchmarkingDoh) "DNS 测速中…" else "DNS 测速优选",
+                    subtitle = dohProvider.displayName.substringBefore(" "),
                     icon = Icons.Default.Speed,
-                    iconBgColor = CupertinoColors.brandPrimary,
-                    iconTint = CupertinoColors.onBrandPrimary,
-                    modifier = Modifier.weight(1f),
-                    onClick = {
-                        if (!isBenchmarkingDoh) {
-                            isBenchmarkingDoh = true
-                            coroutineScope.launch {
-                                val scores = DoHResolver.benchmarkAllProviders()
-                                isBenchmarkingDoh = false
-                                val fastest = scores.entries.filter { it.value >= 0L }.minByOrNull { it.value }
+                    onClick = if (isBenchmarkingDoh) null else ({
+                        isBenchmarkingDoh = true
+                        coroutineScope.launch {
+                            try {
+                                val fastest = DoHResolver.benchmarkAllProviders().entries
+                                    .filter { it.value >= 0L }.minByOrNull { it.value }
                                 if (fastest != null) {
                                     RuleManager.setDoHProvider(fastest.key)
-                                    showNotice("已优选 ${fastest.key.displayName} (${fastest.value}ms)")
+                                    showNotice("已切换到 ${fastest.key.displayName} (${fastest.value} ms)")
                                 } else {
                                     showNotice("DNS 测速均超时，请检查当前网络", isError = true)
                                 }
+                            } finally {
+                                isBenchmarkingDoh = false
                             }
                         }
-                    }
+                    })
                 )
-
-                ShortcutCard(
-                    title = "打不开？诊断一下",
-                    subtitle = "检测任意网址并生成规则",
+                CupertinoCell(
+                    title = "诊断网址",
                     icon = Icons.Default.Search,
-                    iconBgColor = CupertinoColors.systemTeal,
-                    iconTint = CupertinoColors.onBrandSecondary,
-                    modifier = Modifier.weight(1f),
                     onClick = {
                         UiIntents.requestDiagnosis("")
                         onNavigateToTab(3)
                     }
                 )
-            }
-
-            Spacer(modifier = Modifier.height(12.dp))
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                ShortcutCard(
+                CupertinoCell(
                     title = "添加自定义规则",
                     subtitle = "已启用 $enabledRuleCount/$totalRuleCount 组规则",
                     icon = Icons.Default.AddCircleOutline,
-                    iconBgColor = CupertinoColors.brandSecondary,
-                    iconTint = CupertinoColors.onBrandSecondary,
-                    modifier = Modifier.weight(1f),
                     onClick = {
                         UiIntents.requestAddRule()
                         onNavigateToTab(1)
                     }
                 )
-
-                ShortcutCard(
+                CupertinoCell(
                     title = "复制当前令牌",
-                    subtitle = "直达 Steam 令牌一键复制",
                     icon = Icons.Default.ContentCopy,
-                    iconBgColor = CupertinoColors.systemOrange,
-                    iconTint = Color.White,
-                    modifier = Modifier.weight(1f),
+                    showDivider = false,
                     onClick = {
                         UiIntents.requestCopyToken()
                         onNavigateToTab(2)
                     }
                 )
             }
-
-            Spacer(modifier = Modifier.height(20.dp))
+            Spacer(Modifier.height(20.dp))
         }
 
         // Live Hit Activity Feed
@@ -793,7 +577,7 @@ fun HomeScreen(
                 }
             }
 
-            Spacer(modifier = Modifier.height(120.dp))
+            Spacer(modifier = Modifier.height(20.dp))
         }
     }
 
@@ -835,9 +619,7 @@ fun HomeScreen(
 }
 
 @Composable
-private fun LaneFlowCard(
-    isVpnRunning: Boolean,
-    reduceMotion: Boolean,
+private fun LaneFlowSummary(
     acceleratedCount: Int,
     directCount: Int,
     acceleratedActive: Int,
@@ -849,65 +631,48 @@ private fun LaneFlowCard(
     directLabel: String,
     speedHistory: List<SpeedSample>
 ) {
-    Surface(
-        shape = RoundedCornerShape(14.dp),
-        color = CupertinoColors.systemGroupedBackground,
-        border = BorderStroke(0.5.dp, CupertinoColors.cardBorder),
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    "LANE FLOW",
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = 1.2.sp,
-                    color = CupertinoColors.secondaryLabel
-                )
-                Text(
-                    "最近 ${totalRecent.coerceAtMost(60)} 条连接",
-                    fontSize = 10.sp,
-                    color = CupertinoColors.secondaryLabel
-                )
-            }
-            Spacer(modifier = Modifier.height(10.dp))
-            LaneFlowTrack(
-                label = "加速轨",
-                detail = acceleratedLabel,
-                recentCount = acceleratedCount,
-                activeCount = acceleratedActive,
-                totalRecent = totalRecent,
-                recentBytes = acceleratedBytes,
-                isVpnRunning = isVpnRunning,
-                reduceMotion = reduceMotion,
-                color = CupertinoColors.brandPrimary
+    Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("连接概览", style = MaterialTheme.typography.titleSmall, color = CupertinoColors.label)
+            Text(
+                "最近 ${totalRecent.coerceAtMost(60)} 条连接",
+                fontSize = 10.sp,
+                color = CupertinoColors.secondaryLabel
             )
-            Spacer(modifier = Modifier.height(10.dp))
-            LaneFlowTrack(
-                label = "直连轨",
-                detail = directLabel,
-                recentCount = directCount,
-                activeCount = directActive,
-                totalRecent = totalRecent,
-                recentBytes = directBytes,
-                isVpnRunning = isVpnRunning,
-                reduceMotion = reduceMotion,
-                color = CupertinoColors.brandSecondary
-            )
+        }
+        Spacer(modifier = Modifier.height(10.dp))
+        LaneFlowTrack(
+            label = "加速轨",
+            detail = acceleratedLabel,
+            recentCount = acceleratedCount,
+            activeCount = acceleratedActive,
+            totalRecent = totalRecent,
+            recentBytes = acceleratedBytes,
+            color = CupertinoColors.brandPrimary
+        )
+        Spacer(modifier = Modifier.height(10.dp))
+        LaneFlowTrack(
+            label = "直连轨",
+            detail = directLabel,
+            recentCount = directCount,
+            activeCount = directActive,
+            totalRecent = totalRecent,
+            recentBytes = directBytes,
+            color = CupertinoColors.systemTeal
+        )
 
-            // 60s throughput sparkline (B9)
-            if (isVpnRunning && speedHistory.size >= 2) {
-                Spacer(modifier = Modifier.height(10.dp))
-                ThroughputSparkline(
-                    samples = speedHistory,
-                    rxColor = CupertinoColors.brandPrimary,
-                    txColor = CupertinoColors.brandSecondary
-                )
-            }
+        // 60s throughput sparkline (B9)
+        if (speedHistory.size >= 2) {
+            Spacer(modifier = Modifier.height(10.dp))
+            ThroughputSparkline(
+                samples = speedHistory,
+                rxColor = CupertinoColors.brandPrimary,
+                txColor = CupertinoColors.systemTeal
+            )
         }
     }
 }
@@ -918,9 +683,7 @@ private fun ThroughputSparkline(
     rxColor: Color,
     txColor: Color
 ) {
-    val peakBps = remember(samples) {
-        samples.maxOfOrNull { maxOf(it.rxBps, it.txBps) }?.coerceAtLeast(1024L) ?: 1024L
-    }
+    val peakBps = remember(samples) { samples.maxOf { maxOf(it.rxBps, it.txBps) } }
     Column(modifier = Modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -949,16 +712,18 @@ private fun ThroughputSparkline(
             if (count < 2) return@Canvas
             val w = size.width
             val h = size.height
-            val stepX = w / (count - 1).toFloat()
+            val endMs = samples.last().timestampMs
+            val yScale = peakBps.coerceAtLeast(1L).toFloat()
 
             val rxPath = Path()
             val rxFillPath = Path()
             val txPath = Path()
 
             samples.forEachIndexed { idx, sample ->
-                val x = idx * stepX
-                val rxY = h - (sample.rxBps.toFloat() / peakBps.toFloat()).coerceIn(0f, 1f) * (h - 4f) - 2f
-                val txY = h - (sample.txBps.toFloat() / peakBps.toFloat()).coerceIn(0f, 1f) * (h - 4f) - 2f
+                val ageFraction = ((endMs - sample.timestampMs) / 60_000f).coerceIn(0f, 1f)
+                val x = (1f - ageFraction) * w
+                val rxY = h - (sample.rxBps / yScale) * (h - 4f) - 2f
+                val txY = h - (sample.txBps / yScale) * (h - 4f) - 2f
                 if (idx == 0) {
                     rxPath.moveTo(x, rxY)
                     rxFillPath.moveTo(x, h)
@@ -1012,20 +777,13 @@ private fun LaneFlowTrack(
     activeCount: Int,
     totalRecent: Int,
     recentBytes: Long,
-    isVpnRunning: Boolean,
-    reduceMotion: Boolean,
     color: Color
 ) {
-    val targetFraction = if (totalRecent > 0) {
+    val fraction = if (totalRecent > 0) {
         (recentCount.toFloat() / totalRecent.toFloat()).coerceIn(0f, 1f)
     } else {
         0f
     }
-    val fraction by animateFloatAsState(
-        targetValue = targetFraction,
-        animationSpec = spring(dampingRatio = 0.9f, stiffness = 260f),
-        label = "lane_fraction"
-    )
 
     Column {
         Row(
@@ -1060,46 +818,25 @@ private fun LaneFlowTrack(
                 fontSize = 13.sp,
                 fontWeight = FontWeight.Bold,
                 fontFamily = FontFamily.Monospace,
-                color = color
+                color = CupertinoColors.label
             )
         }
         Spacer(modifier = Modifier.height(6.dp))
-        BoxWithConstraints(
+        Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(10.dp)
-                .clip(CircleShape)
-                .background(CupertinoColors.secondarySystemGroupedBackground)
+                .height(5.dp)
+                .clip(RoundedCornerShape(2.dp))
+                .background(CupertinoColors.tertiarySystemFill)
         ) {
             Box(
                 modifier = Modifier
                     .fillMaxHeight()
                     .fillMaxWidth(fraction)
-                    .clip(CircleShape)
-                    .background(color.copy(alpha = 0.24f))
+                    .clip(RoundedCornerShape(2.dp))
+                    .background(color)
             )
-            if (isVpnRunning && activeCount > 0 && !reduceMotion) {
-                val transition = rememberInfiniteTransition(label = "lane_live_flow")
-                val phase by transition.animateFloat(
-                    initialValue = 0f,
-                    targetValue = 1f,
-                    animationSpec = infiniteRepeatable(
-                        animation = tween(durationMillis = 1800, easing = LinearEasing)
-                    ),
-                    label = "lane_live_phase"
-                )
-                val dotCount = activeCount.coerceAtMost(3)
-                repeat(dotCount) { index ->
-                    val position = (phase + index.toFloat() / dotCount.toFloat()) % 1f
-                    Box(
-                        modifier = Modifier
-                            .offset(x = (maxWidth - 6.dp) * position)
-                            .size(6.dp)
-                            .align(Alignment.CenterStart)
-                            .background(color, CircleShape)
-                    )
-                }
-            }
+
         }
         Spacer(modifier = Modifier.height(5.dp))
         Row(
@@ -1120,8 +857,7 @@ private fun LaneFlowTrack(
             )
         }
     }
-}
-
+            }
 private fun formatLaneBytes(bytes: Long): String = when {
     bytes < 1024L -> "$bytes B"
     bytes < 1024L * 1024L -> String.format(Locale.US, "%.1f KB", bytes / 1024.0)
@@ -1148,85 +884,5 @@ private fun TelemetryStatColumn(label: String, value: String) {
             overflow = TextOverflow.Ellipsis,
             color = CupertinoColors.label
         )
-    }
-}
-
-@Composable
-fun ShortcutCard(
-    title: String,
-    subtitle: String,
-    icon: ImageVector,
-    iconBgColor: Color,
-    modifier: Modifier = Modifier,
-    iconTint: Color = Color.White,
-    onClick: () -> Unit
-) {
-    val haptic = LocalHapticFeedback.current
-    val interactionSource = remember { MutableInteractionSource() }
-    val isPressed by interactionSource.collectIsPressedAsState()
-    val scale by animateFloatAsState(
-        targetValue = if (isPressed) 0.95f else 1.0f,
-        animationSpec = spring(dampingRatio = 0.8f, stiffness = 500f),
-        label = "shortcut_press"
-    )
-
-    Surface(
-        shape = RoundedCornerShape(16.dp),
-        color = CupertinoColors.secondarySystemGroupedBackground,
-        border = BorderStroke(0.5.dp, CupertinoColors.cardBorder),
-        modifier = modifier
-            .heightIn(min = 104.dp)
-            .scale(scale)
-            .clickable(
-                interactionSource = interactionSource,
-                indication = null,
-                onClick = {
-                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    onClick()
-                }
-            )
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(14.dp),
-            verticalArrangement = Arrangement.SpaceBetween
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(32.dp)
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(iconBgColor),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = icon,
-                    contentDescription = null,
-                    tint = iconTint,
-                    modifier = Modifier.size(18.dp)
-                )
-            }
-
-            Spacer(modifier = Modifier.height(14.dp))
-
-            Column {
-                Text(
-                    text = title,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    color = CupertinoColors.label
-                )
-                Spacer(modifier = Modifier.height(2.dp))
-                Text(
-                    text = subtitle,
-                    fontSize = 11.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    color = CupertinoColors.secondaryLabel
-                )
-            }
-        }
     }
 }
