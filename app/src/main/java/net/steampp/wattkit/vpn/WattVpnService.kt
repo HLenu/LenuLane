@@ -38,6 +38,7 @@ import java.util.concurrent.ConcurrentHashMap
 class WattVpnService : VpnService() {
     private val tag = "WattVpnService"
     private val lifecycleLock = Any()
+    private val notificationLock = Any()
     private val networkStateLock = Any()
 
     private var vpnInterface: ParcelFileDescriptor? = null
@@ -55,24 +56,41 @@ class WattVpnService : VpnService() {
     @Volatile private var startedBySystem = false
     @Volatile private var foregroundStarted = false
     @Volatile private var failureReason = ""
+    private var lastNotificationUpdateMs = 0L
+    private var lastNotificationSignature = ""
 
     companion object {
         const val ACTION_START = "net.steampp.wattkit.vpn.START"
         const val ACTION_STOP = "net.steampp.wattkit.vpn.STOP"
         const val ACTION_RESTART = "net.steampp.wattkit.vpn.RESTART"
         const val EXTRA_APP_REQUEST = "net.steampp.wattkit.vpn.extra.APP_REQUEST"
+
+        const val STATUS_IDLE = "未启动"
+        const val STATUS_STARTING = "正在启动"
+        const val STATUS_ESTABLISHING = "正在建立隧道"
+        const val STATUS_RUNNING = "运行中"
+        const val STATUS_STOPPING = "正在停止"
+        const val STATUS_FAILED = "启动失败"
+
         private const val NOTIFICATION_ID = 1001
         private const val CHANNEL_ID = "wattkit_vpn_channel"
         private const val STOP_REQUEST_CODE = 1002
+        private const val RUNNING_NOTIFICATION_MIN_INTERVAL_MS = 3000L
 
         private val _isRunning = MutableStateFlow(false)
         val isRunning = _isRunning.asStateFlow()
 
-        private val _serviceStatus = MutableStateFlow("未启动")
+        private val _serviceStatus = MutableStateFlow(STATUS_IDLE)
         val serviceStatus = _serviceStatus.asStateFlow()
+
+        private val _lastFailureReason = MutableStateFlow("")
+        val lastFailureReason = _lastFailureReason.asStateFlow()
 
         private val _isSystemManaged = MutableStateFlow(false)
         val isSystemManaged = _isSystemManaged.asStateFlow()
+
+        fun isTransitioningStatus(status: String): Boolean =
+            status == STATUS_STARTING || status == STATUS_ESTABLISHING || status == STATUS_STOPPING
 
         private val _startTime = MutableStateFlow(0L)
         val startTime = _startTime.asStateFlow()
@@ -92,19 +110,24 @@ class WattVpnService : VpnService() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val appRequested = intent?.getBooleanExtra(EXTRA_APP_REQUEST, false) == true
-        when (intent?.action) {
+        return when (intent?.action) {
             ACTION_START -> {
                 startedBySystem = !appRequested
                 startVpn()
+                if (_isRunning.value && _isSystemManaged.value) START_STICKY else START_NOT_STICKY
             }
             ACTION_STOP -> {
                 startedBySystem = false
                 stopVpn(stopService = true)
+                START_NOT_STICKY
             }
             ACTION_RESTART -> {
-                startedBySystem = false
+                if (appRequested) {
+                    startedBySystem = false
+                }
                 if (_isRunning.value) stopVpn(stopService = false)
                 startVpn()
+                if (_isRunning.value && _isSystemManaged.value) START_STICKY else START_NOT_STICKY
             }
             else -> {
                 // Android starts an unmarked VpnService instance for Always-on VPN.
@@ -112,12 +135,13 @@ class WattVpnService : VpnService() {
                 startedBySystem = !appRequested
                 if (startedBySystem) {
                     startVpn()
+                    if (_isRunning.value) START_STICKY else START_NOT_STICKY
                 } else {
                     Log.w(tag, "Ignoring unrecognized app-originated service action: ${intent?.action}")
+                    START_NOT_STICKY
                 }
             }
         }
-        return START_REDELIVER_INTENT
     }
 
     private fun startVpn() {
@@ -125,21 +149,25 @@ class WattVpnService : VpnService() {
             if (_isRunning.value) return
             val mode = RuleManager.routingMode.value
             failureReason = ""
+            _lastFailureReason.value = ""
             _isSystemManaged.value = startedBySystem ||
                 (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && isAlwaysOn())
-            _serviceStatus.value = "正在启动"
+            _serviceStatus.value = STATUS_STARTING
             Log.i(tag, "Starting WattKit VPN Service (mode=$mode, systemManaged=${_isSystemManaged.value})...")
 
             try {
                 createNotificationChannel()
-                val notification = createNotification()
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                    startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-                } else {
-                    startForeground(NOTIFICATION_ID, notification)
+                synchronized(notificationLock) {
+                    val notification = createNotification()
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                        startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+                    } else {
+                        startForeground(NOTIFICATION_ID, notification)
+                    }
+                    foregroundStarted = true
+                    lastNotificationUpdateMs = System.currentTimeMillis()
+                    lastNotificationSignature = ""
                 }
-                foregroundStarted = true
-                updateNotification()
 
                 // Bind DoH resolver protection callbacks so HTTPS DoH queries bypass tun0
                 DoHResolver.setVpnProtectCallbacks(
@@ -159,8 +187,8 @@ class WattVpnService : VpnService() {
                 registerPhysicalNetworkCallback(dnsEngine)
 
                 // 3. Configure and establish TUN interface (10.0.0.1 virtual DNS)
-                _serviceStatus.value = "正在建立隧道"
-                updateNotification()
+                _serviceStatus.value = STATUS_ESTABLISHING
+                updateNotification(force = true)
                 vpnInterface = configureAndEstablishTun(mode)
                 if (vpnInterface == null) {
                     throw IllegalStateException("系统未授权或无法建立 VPN 隧道")
@@ -182,19 +210,26 @@ class WattVpnService : VpnService() {
 
                 _startTime.value = System.currentTimeMillis()
                 _isRunning.value = true
-                _serviceStatus.value = "运行中"
+                _serviceStatus.value = STATUS_RUNNING
                 startTrafficMonitor()
-                updateNotification()
+                updateNotification(force = true)
                 Log.i(tag, "WattKit VPN started cleanly with in-process TunPacketEngine ($mode)")
             } catch (e: Exception) {
                 Log.e(tag, "Failed to start VPN", e)
                 stopVpn(stopService = false)
-                failureReason = e.message?.take(120).orEmpty().ifBlank { e.javaClass.simpleName }
-                _serviceStatus.value = "启动失败"
-                updateNotification()
-                if (foregroundStarted) {
-                    stopForeground(STOP_FOREGROUND_DETACH)
-                    foregroundStarted = false
+                val reason = e.message?.take(120).orEmpty().ifBlank { e.javaClass.simpleName }
+                failureReason = reason
+                _lastFailureReason.value = reason
+                _isSystemManaged.value = false
+                _serviceStatus.value = STATUS_FAILED
+                synchronized(notificationLock) {
+                    if (foregroundStarted) {
+                        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                        manager.notify(NOTIFICATION_ID, createNotification())
+                        stopForeground(STOP_FOREGROUND_DETACH)
+                        foregroundStarted = false
+                        lastNotificationSignature = ""
+                    }
                 }
                 stopSelf()
             }
@@ -286,7 +321,7 @@ class WattVpnService : VpnService() {
             dnsEngine.updateUpstreamServers(collectedDns)
         }
         currentUnderlyingNetwork = preferred
-        if (preferred != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1) {
+        if (preferred != null) {
             setUnderlyingNetworks(arrayOf(preferred))
             _networkStatus.value = formatNetworkLabel(physicalNetworks[preferred])
         } else {
@@ -332,9 +367,7 @@ class WattVpnService : VpnService() {
                     if (physicalNetworks.isEmpty()) {
                         currentUnderlyingNetwork = null
                         _networkStatus.value = "等待物理网络恢复..."
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1) {
-                            setUnderlyingNetworks(null)
-                        }
+                        setUnderlyingNetworks(null)
                         return
                     }
                 }
@@ -361,9 +394,7 @@ class WattVpnService : VpnService() {
                 val networkChanged = net != currentUnderlyingNetwork
                 if (networkChanged) {
                     currentUnderlyingNetwork = net
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1) {
-                        setUnderlyingNetworks(arrayOf(net))
-                    }
+                    setUnderlyingNetworks(arrayOf(net))
                     DoHResolver.clearCache()
                     dnsEngine.clearCache()
                 }
@@ -401,11 +432,17 @@ class WattVpnService : VpnService() {
         }
     }
 
-    private fun stopVpn(stopService: Boolean) {
+    private fun stopVpn(stopService: Boolean, preserveFailureState: Boolean = false) {
         synchronized(lifecycleLock) {
+            val keepFailed = preserveFailureState &&
+                !_isRunning.value &&
+                _serviceStatus.value == STATUS_FAILED
+
             Log.i(tag, "Stopping WattKit VPN Service...")
-            _serviceStatus.value = "正在停止"
-            if (foregroundStarted) updateNotification()
+            if (!keepFailed) {
+                _serviceStatus.value = STATUS_STOPPING
+                updateNotification(force = true)
+            }
 
             _isRunning.value = false
             trafficJob?.cancel()
@@ -413,7 +450,7 @@ class WattVpnService : VpnService() {
             _startTime.value = 0L
             _rxSpeed.value = "0.0 KB/s"
             _txSpeed.value = "0.0 KB/s"
-            _networkStatus.value = "未启动"
+            _networkStatus.value = STATUS_IDLE
             _dnsCacheHits.value = 0L
 
             unregisterNetworkCallbackLocked()
@@ -432,19 +469,36 @@ class WattVpnService : VpnService() {
             try { vpnInterface?.close() } catch (_: Exception) {}
             vpnInterface = null
 
-            _serviceStatus.value = "未启动"
-            if (stopService) {
-                if (foregroundStarted) stopForeground(STOP_FOREGROUND_REMOVE)
-                foregroundStarted = false
+            if (!keepFailed) {
+                _serviceStatus.value = STATUS_IDLE
                 failureReason = ""
+                _lastFailureReason.value = ""
+            }
+            if (stopService) {
+                synchronized(notificationLock) {
+                    if (foregroundStarted) {
+                        foregroundStarted = false
+                        lastNotificationSignature = ""
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                    }
+                }
                 _isSystemManaged.value = false
                 stopSelf()
+            } else if (preserveFailureState) {
+                synchronized(notificationLock) {
+                    if (foregroundStarted) {
+                        foregroundStarted = false
+                        lastNotificationSignature = ""
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                    }
+                }
+                _isSystemManaged.value = false
             }
         }
     }
 
     override fun onDestroy() {
-        stopVpn(stopService = false)
+        stopVpn(stopService = false, preserveFailureState = true)
         serviceScope.cancel()
         super.onDestroy()
     }
@@ -468,6 +522,7 @@ class WattVpnService : VpnService() {
                 val interactive = powerManager?.isInteractive ?: true
                 val intervalMs = if (interactive) 1000L else 5000L
                 delay(intervalMs)
+                if (!_isRunning.value) break
                 val currUidRx = TrafficStats.getUidRxBytes(myUid).coerceAtLeast(0L)
                 val currUidTx = TrafficStats.getUidTxBytes(myUid).coerceAtLeast(0L)
                 val currProxyRx = LocalProxyServer.totalRxBytes.get()
@@ -485,7 +540,7 @@ class WattVpnService : VpnService() {
                 _rxSpeed.value = formatSpeed(deltaRx)
                 _txSpeed.value = formatSpeed(deltaTx)
                 _dnsCacheHits.value = smartDnsEngine?.cacheHits?.get() ?: 0L
-                updateNotification()
+                updateNotification(force = false)
 
                 prevUidRx = currUidRx
                 prevUidTx = currUidTx
@@ -519,6 +574,15 @@ class WattVpnService : VpnService() {
         }
     }
 
+    private fun notificationContentFor(status: String, mode: RoutingMode): String = when (status) {
+        STATUS_STARTING -> "正在初始化本地分流引擎…"
+        STATUS_ESTABLISHING -> "正在建立本地 VPN 隧道…"
+        STATUS_RUNNING -> "${mode.displayName} · ↓ ${_rxSpeed.value} ↑ ${_txSpeed.value} · 命中 ${TrafficTelemetry.totalHits.value}"
+        STATUS_STOPPING -> "正在释放隧道和网络资源…"
+        STATUS_FAILED -> failureReason.ifBlank { "VPN 启动失败，请打开应用查看详情" }
+        else -> "服务未运行"
+    }
+
     private fun createNotification(): Notification {
         val status = _serviceStatus.value
         val mode = RuleManager.routingMode.value
@@ -531,14 +595,7 @@ class WattVpnService : VpnService() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
-        val content = when (status) {
-            "正在启动" -> "正在初始化本地分流引擎…"
-            "正在建立隧道" -> "正在建立本地 VPN 隧道…"
-            "运行中" -> "${mode.displayName} · ↓ ${_rxSpeed.value} ↑ ${_txSpeed.value} · 命中 ${TrafficTelemetry.totalHits.value}"
-            "正在停止" -> "正在释放隧道和网络资源…"
-            "启动失败" -> failureReason.ifBlank { "VPN 启动失败，请打开应用查看详情" }
-            else -> "服务未运行"
-        }
+        val content = notificationContentFor(status, mode)
 
         val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("LenuLane · $status")
@@ -550,12 +607,12 @@ class WattVpnService : VpnService() {
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setOnlyAlertOnce(true)
             .setShowWhen(false)
-            .setOngoing(status != "启动失败")
-            .setAutoCancel(status == "启动失败")
+            .setOngoing(status != STATUS_FAILED)
+            .setAutoCancel(status == STATUS_FAILED)
 
         // Android controls Always-on VPN lifecycle; do not offer a manual disconnect action
         // for a service instance started by the system.
-        if (!_isSystemManaged.value && status != "启动失败") {
+        if (!_isSystemManaged.value && status != STATUS_FAILED && status != STATUS_STOPPING) {
             val stopIntent = PendingIntent.getService(
                 this,
                 STOP_REQUEST_CODE,
@@ -564,13 +621,26 @@ class WattVpnService : VpnService() {
             )
             builder.addAction(R.drawable.ic_stat_lenulane, "停止", stopIntent)
         }
-        if (status == "启动失败") builder.setTimeoutAfter(15_000L)
+        if (status == STATUS_FAILED) builder.setTimeoutAfter(15_000L)
         return builder.build()
     }
 
-    private fun updateNotification() {
-        if (!foregroundStarted) return
-        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        manager.notify(NOTIFICATION_ID, createNotification())
+    private fun updateNotification(force: Boolean = false) {
+        synchronized(notificationLock) {
+            if (!foregroundStarted) return
+            val status = _serviceStatus.value
+            val mode = RuleManager.routingMode.value
+            val content = notificationContentFor(status, mode)
+            val signature = "$status|${_isSystemManaged.value}|$content"
+            val now = System.currentTimeMillis()
+            if (!force && status == STATUS_RUNNING) {
+                if (signature == lastNotificationSignature) return
+                if (now - lastNotificationUpdateMs < RUNNING_NOTIFICATION_MIN_INTERVAL_MS) return
+            }
+            val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            manager.notify(NOTIFICATION_ID, createNotification())
+            lastNotificationUpdateMs = now
+            lastNotificationSignature = signature
+        }
     }
 }
