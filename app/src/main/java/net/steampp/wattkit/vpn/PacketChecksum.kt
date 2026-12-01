@@ -28,23 +28,30 @@ object PacketChecksum {
      * Parses RFC 7323 TCP Window Scale option (Kind = 3, Length = 3) from a TCP header.
      * Returns null if not present, or the clamped shift count [0..14].
      */
-    fun parseTcpWindowScale(pkt: ByteArray, tcpHeaderOffset: Int, tcpHeaderLen: Int): Int? {
-        if (tcpHeaderLen <= 20) return null
+    fun parseTcpWindowScale(pkt: ByteArray, tcpHeaderOffset: Int, tcpHeaderLen: Int): Int? =
+        tcpOptionOffset(pkt, tcpHeaderOffset, tcpHeaderLen, kind = 3, length = 3)
+            ?.let { (pkt[it].toInt() and 0xFF).coerceAtMost(14) }
+
+    internal fun parseTcpMss(pkt: ByteArray, tcpHeaderOffset: Int, tcpHeaderLen: Int): Int =
+        tcpOptionOffset(pkt, tcpHeaderOffset, tcpHeaderLen, kind = 2, length = 4)
+            ?.let { readUInt16(pkt, it).takeIf { mss -> mss > 0 } } ?: 536
+
+    private fun tcpOptionOffset(
+        pkt: ByteArray, tcpHeaderOffset: Int, tcpHeaderLen: Int, kind: Int, length: Int
+    ): Int? {
         val end = (tcpHeaderOffset + tcpHeaderLen).coerceAtMost(pkt.size)
         var i = tcpHeaderOffset + 20
         while (i < end) {
-            val kind = pkt[i].toInt() and 0xFF
-            when (kind) {
+            val option = pkt[i].toInt() and 0xFF
+            when (option) {
                 0 -> return null // EOL
-                1 -> i += 1      // NOP
+                1 -> i++         // NOP
                 else -> {
                     if (i + 1 >= end) return null
-                    val optLen = pkt[i + 1].toInt() and 0xFF
-                    if (optLen < 2 || i + optLen > end) return null
-                    if (kind == 3 && optLen == 3) {
-                        return (pkt[i + 2].toInt() and 0xFF).coerceIn(0, 14)
-                    }
-                    i += optLen
+                    val optionLength = pkt[i + 1].toInt() and 0xFF
+                    if (optionLength < 2 || i + optionLength > end) return null
+                    if (option == kind && optionLength == length) return i + 2
+                    i += optionLength
                 }
             }
         }
