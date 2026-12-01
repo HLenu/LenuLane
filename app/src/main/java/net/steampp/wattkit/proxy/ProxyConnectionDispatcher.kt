@@ -37,7 +37,8 @@ object ProxyConnectionDispatcher {
         val ip: String,
         val preReadDownBuf: ByteArray?,
         val preReadDownLen: Int,
-        val initialWrittenUpstream: Boolean
+        val initialWrittenUpstream: Boolean,
+        val desyncMode: TlsDesyncMode
     )
 
     /**
@@ -172,6 +173,10 @@ object ProxyConnectionDispatcher {
         var targetSocket: Socket? = null
         var entryId = -1L
         var success = false
+        var appliedStrategy: AccelerationStrategy? = null
+        var appliedDesyncMode: TlsDesyncMode? = null
+        var appliedRuleId: String? = null
+        var failureReason: String? = null
         val rxCounter = AtomicLong(0L)
         val startMs = System.currentTimeMillis()
 
@@ -209,6 +214,12 @@ object ProxyConnectionDispatcher {
 
                         useTlsFragment = isTlsClientHello && RuleManager.tlsFragmentEnabled.value
                         val configuredDesyncMode = RuleManager.tlsDesyncMode.value
+                        // ADAPTIVE keeps trying both split modes; learned health only decides which goes first.
+                        val learnedMode = if (configuredDesyncMode == TlsDesyncMode.ADAPTIVE) {
+                            RuleHealth.learnedDesyncMode(matchedRule.id)
+                        } else {
+                            null
+                        }
                         val attempts = candidates.take(3)
 
                         suspend fun attemptCandidate(
@@ -238,7 +249,7 @@ object ProxyConnectionDispatcher {
                             }
                             val desyncModeForAttempt = when (configuredDesyncMode) {
                                 TlsDesyncMode.ADAPTIVE ->
-                                    if (idx == 0) TlsDesyncMode.TLS_RECORD_SPLIT else TlsDesyncMode.TCP_SEGMENT_SPLIT
+                                    RuleHealth.adaptiveModeForAttempt(learnedMode, idx)
                                 else -> configuredDesyncMode
                             }
                             var written = false
@@ -281,7 +292,8 @@ object ProxyConnectionDispatcher {
                                     ip = candIp,
                                     preReadDownBuf = probeDownBuf,
                                     preReadDownLen = probeDownLen,
-                                    initialWrittenUpstream = written
+                                    initialWrittenUpstream = written,
+                                    desyncMode = desyncModeForAttempt
                                 )
                             } catch (e: CancellationException) {
                                 if (ownershipTaken.compareAndSet(false, true)) {
@@ -343,6 +355,7 @@ object ProxyConnectionDispatcher {
                         preReadDownBuf = connected.preReadDownBuf
                         preReadDownLen = connected.preReadDownLen
                         initialWrittenUpstream = connected.initialWrittenUpstream
+                        appliedDesyncMode = connected.desyncMode
                     }
 
                     AccelerationStrategy.CLEAN_DNS_DIRECT -> {
@@ -379,6 +392,9 @@ object ProxyConnectionDispatcher {
                         }
                     }
                 }
+                appliedStrategy = strategy
+                appliedRuleId = matchedRule.id
+                if (!useTlsFragment) appliedDesyncMode = null
 
                 val connectLatency = System.currentTimeMillis() - startMs
                 entryId = TrafficTelemetry.onConnectionStarted(
@@ -466,6 +482,7 @@ object ProxyConnectionDispatcher {
             return@withContext success
         } catch (e: Exception) {
             Log.d(TAG, "Relay error for ${effectiveDomain ?: fallbackIp}:$targetPort -> ${e.message}")
+            failureReason = "${e.javaClass.simpleName}: ${e.message ?: ""}".trim()
             if (entryId == -1L) {
                 val errLatency = System.currentTimeMillis() - startMs
                 entryId = TrafficTelemetry.onConnectionStarted(
@@ -488,6 +505,18 @@ object ProxyConnectionDispatcher {
                     ruleId = matchedRule?.id,
                     success = success,
                     latencyMs = null
+                )
+            }
+            val healthRuleId = appliedRuleId
+            val healthStrategy = appliedStrategy
+            if (healthRuleId != null && healthStrategy != null) {
+                RuleHealth.recordOutcome(
+                    ruleId = healthRuleId,
+                    strategy = healthStrategy,
+                    desyncMode = appliedDesyncMode,
+                    success = success,
+                    latencyMs = System.currentTimeMillis() - startMs,
+                    error = failureReason
                 )
             }
         }

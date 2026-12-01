@@ -19,7 +19,9 @@ data class SteamAccount(
     val id: String,
     val accountName: String,
     val sharedSecret: String,
-    val identitySecret: String = ""
+    val identitySecret: String = "",
+    /** SteamID64 taken from the maFile `Session.SteamID`; empty when the source did not carry one. */
+    val steamId: String = ""
 )
 
 /**
@@ -132,13 +134,7 @@ class AccountStorage private constructor(context: Context) {
     fun saveAccounts(accounts: List<SteamAccount>) {
         val jsonArray = JSONArray()
         for (acc in accounts) {
-            val obj = JSONObject().apply {
-                put("id", acc.id)
-                put("account_name", acc.accountName)
-                put("shared_secret", acc.sharedSecret)
-                put("identity_secret", acc.identitySecret)
-            }
-            jsonArray.put(obj)
+            jsonArray.put(accountToJson(acc))
         }
         prefs.edit()
             .putString(KEY_BLOB, KeystoreCrypto.encrypt(jsonArray.toString().toByteArray(Charsets.UTF_8)))
@@ -176,6 +172,27 @@ class AccountStorage private constructor(context: Context) {
         return true
     }
 
+    /**
+     * Renames an account. Names are the merge key for imports, so a rename that would
+     * collide with another account (case-insensitive) is rejected instead of silently merging.
+     */
+    @Synchronized
+    fun renameAccount(id: String, newName: String): Boolean {
+        val cleanName = newName.trim()
+        if (cleanName.isEmpty()) return false
+        val current = readAccounts().toMutableList()
+        if (lastReadDecryptFailed) {
+            Log.e(TAG, "Refusing to overwrite encrypted account blob after decryption failure")
+            return false
+        }
+        val index = current.indexOfFirst { it.id == id }
+        if (index == -1) return false
+        if (current.any { it.id != id && it.accountName.equals(cleanName, ignoreCase = true) }) return false
+        current[index] = current[index].copy(accountName = cleanName)
+        saveAccounts(current)
+        return true
+    }
+
     fun parseMaFile(jsonStr: String): SteamAccount? {
         return try {
             val obj = JSONObject(jsonStr)
@@ -183,30 +200,79 @@ class AccountStorage private constructor(context: Context) {
             if (sharedSecret.isEmpty()) return null
             val accountName = obj.optString("account_name", "Steam Account")
             val identitySecret = obj.optString("identity_secret", "")
+            val steamId = obj.optJSONObject("Session")?.optString("SteamID").orEmpty()
             SteamAccount(
                 id = UUID.randomUUID().toString(),
                 accountName = accountName,
                 sharedSecret = sharedSecret,
-                identitySecret = identitySecret
+                identitySecret = identitySecret,
+                steamId = steamId
             )
         } catch (_: Exception) {
             null
         }
     }
 
+    /** maFile-compatible JSON for one account, used by the explicit per-account export action. */
+    fun exportAccountMaFile(account: SteamAccount): String {
+        val obj = accountToJson(account)
+        if (account.steamId.isNotBlank()) {
+            obj.put("Session", JSONObject().put("SteamID", account.steamId))
+        }
+        return obj.toString(2)
+    }
+
+    private fun accountToJson(acc: SteamAccount): JSONObject = JSONObject().apply {
+        put("id", acc.id)
+        put("account_name", acc.accountName)
+        put("shared_secret", acc.sharedSecret)
+        put("identity_secret", acc.identitySecret)
+        put("steam_id", acc.steamId)
+    }
+
     @Synchronized
-    fun exportAccountsJson(): String {
+    fun exportEncryptedBackup(passphrase: CharArray): ByteArray? {
         val current = readAccounts()
+        if (lastReadDecryptFailed || current.isEmpty()) return null
+
         val arr = JSONArray()
         for (acc in current) {
-            arr.put(JSONObject().apply {
-                put("id", acc.id)
-                put("account_name", acc.accountName)
-                put("shared_secret", acc.sharedSecret)
-                put("identity_secret", acc.identitySecret)
-            })
+            arr.put(accountToJson(acc))
         }
-        return arr.toString(2)
+        val plain = arr.toString().toByteArray(Charsets.UTF_8)
+        return try {
+            PortableBackupCrypto.encrypt(plain, passphrase)
+        } finally {
+            plain.fill(0)
+        }
+    }
+
+    @Synchronized
+    fun importEncryptedBackup(blob: ByteArray, passphrase: CharArray): Int {
+        val plain = PortableBackupCrypto.decrypt(blob, passphrase) ?: return 0
+        val incoming = try {
+            parseAccounts(String(plain, Charsets.UTF_8))
+        } finally {
+            plain.fill(0)
+        } ?: return 0
+
+        val validAccounts = incoming.filter {
+            it.accountName.isNotBlank() && SteamTotp.isValidBase64Secret(it.sharedSecret)
+        }
+        if (validAccounts.isEmpty()) return 0
+
+        val current = readAccounts().toMutableList()
+        if (lastReadDecryptFailed) {
+            Log.e(TAG, "Refusing to import encrypted backup while local vault cannot be decrypted")
+            return 0
+        }
+
+        for (account in validAccounts) {
+            current.removeAll { it.accountName.equals(account.accountName, ignoreCase = true) }
+            current.add(account)
+        }
+        saveAccounts(current)
+        return validAccounts.size
     }
 
     @Synchronized
@@ -295,7 +361,8 @@ class AccountStorage private constructor(context: Context) {
                         id = obj.optString("id").ifBlank { UUID.randomUUID().toString() },
                         accountName = obj.optString("account_name", "Steam User"),
                         sharedSecret = obj.optString("shared_secret", ""),
-                        identitySecret = obj.optString("identity_secret", "")
+                        identitySecret = obj.optString("identity_secret", ""),
+                        steamId = obj.optString("steam_id", "")
                     )
                 )
             }

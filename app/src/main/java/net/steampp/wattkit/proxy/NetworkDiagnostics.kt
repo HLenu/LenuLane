@@ -5,14 +5,18 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody
+import net.steampp.wattkit.vpn.DnsPacketCodec
 import java.io.File
 import java.io.IOException
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
+import java.net.URI
 import java.net.Socket
 import java.net.SocketAddress
 import java.security.cert.X509Certificate
@@ -48,12 +52,49 @@ data class HostsInspectionResult(
     val summary: String
 )
 
+enum class DiagnosticStageStatus {
+    SUCCESS, WARNING, FAILURE, INFO
+}
+
+data class UrlDiagnosticStage(
+    val id: String,
+    val title: String,
+    val status: DiagnosticStageStatus,
+    val detail: String,
+    val latencyMs: Long? = null
+)
+
+data class UrlDiagnosticReport(
+    val normalizedUrl: String,
+    val host: String,
+    val port: Int,
+    val stages: List<UrlDiagnosticStage>,
+    val summary: String,
+    val recommendedStrategy: AccelerationStrategy?,
+    val recommendedTlsMode: TlsDesyncMode?,
+    val httpCode: Int = 0
+)
+
 /**
  * Shared strict-TLS HTTP executor + real full-pipeline diagnostics & system hosts scanner.
  * Executes real HTTPS requests routed through DoHResolver + TlsFragmenter WITHOUT any
  * HostnameVerifier or TrustManager bypasses.
  */
 object NetworkDiagnostics {
+    private val _requestedDiagnosticHost = MutableStateFlow<String?>(null)
+    val requestedDiagnosticHost = _requestedDiagnosticHost.asStateFlow()
+
+    fun requestUrlDiagnosis(hostname: String) {
+        val host = hostname.lowercase().trim().trimEnd('.')
+        if (host.isNotBlank()) _requestedDiagnosticHost.value = host
+    }
+
+    fun consumeRequestedUrlDiagnosis(hostname: String) {
+        if (_requestedDiagnosticHost.value == hostname) {
+            _requestedDiagnosticHost.value = null
+        }
+    }
+
     private val sharedBaseClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
             .followRedirects(false)
@@ -91,7 +132,9 @@ object NetworkDiagnostics {
         port: Int = 443,
         postBody: RequestBody? = null,
         readBody: Boolean = false,
-        timeoutMs: Long = 6000L
+        timeoutMs: Long = 6000L,
+        fragmentEnabled: Boolean = RuleManager.tlsFragmentEnabled.value,
+        desyncMode: TlsDesyncMode = RuleManager.tlsDesyncMode.value
     ): HttpCallOutcome {
         val start = System.currentTimeMillis()
         val candidates = DoHResolver.resolveCandidates(host)
@@ -121,9 +164,11 @@ object NetworkDiagnostics {
                 postBody = postBody,
                 readBody = readBody,
                 timeoutMs = timeoutMs,
-                startMs = start
+                startMs = start,
+                fragmentEnabled = fragmentEnabled,
+                desyncMode = desyncMode
             )
-            if (outcome.error == null && outcome.httpCode in 200..499) {
+            if (outcome.error == null && outcome.httpCode > 0) {
                 return outcome
             }
             lastOutcome = outcome
@@ -143,11 +188,13 @@ object NetworkDiagnostics {
         postBody: RequestBody?,
         readBody: Boolean,
         timeoutMs: Long,
-        startMs: Long
+        startMs: Long,
+        fragmentEnabled: Boolean,
+        desyncMode: TlsDesyncMode
     ): HttpCallOutcome {
         var serverSocket: ServerSocket? = null
         var bridgeThread: Thread? = null
-        val useFragment = RuleManager.tlsFragmentEnabled.value
+        val useFragment = fragmentEnabled
 
         try {
             serverSocket = ServerSocket(0, 2, InetAddress.getByName("127.0.0.1")).apply {
@@ -178,7 +225,7 @@ object NetworkDiagnostics {
                         val rIn = remoteSock.getInputStream()
                         val rOut = remoteSock.getOutputStream()
 
-                        TlsFragmenter.writeFragmented(rOut, initial.first, initial.second, useFragment)
+                        TlsFragmenter.writeFragmented(rOut, initial.first, initial.second, useFragment, desyncMode)
 
                         val upThread = Thread {
                             try {
@@ -276,6 +323,279 @@ object NetworkDiagnostics {
         }
     }
 
+
+    /**
+     * Diagnoses one user-supplied URL through the active DoH resolver and the same
+     * strict system-CA TLS bridge used by the built-in radar. DNS answer differences
+     * are evidence only; CDN and geo-DNS differences are not treated as proof of poisoning.
+     */
+    suspend fun diagnoseUrl(rawInput: String): UrlDiagnosticReport = withContext(Dispatchers.IO) {
+        val input = rawInput.trim()
+        val candidate = if (input.contains("://")) input else "https://$input"
+        val uri = try {
+            URI(candidate)
+        } catch (_: Exception) {
+            null
+        }
+        val scheme = uri?.scheme?.lowercase()
+        val host = uri?.host?.lowercase()?.trimEnd('.').orEmpty()
+        val port = when {
+            uri == null -> 0
+            uri.port != -1 -> uri.port
+            scheme == "https" -> 443
+            scheme == "http" -> 80
+            else -> 0
+        }
+
+        fun invalidReport(message: String) = UrlDiagnosticReport(
+            normalizedUrl = candidate,
+            host = host,
+            port = port,
+            stages = listOf(
+                UrlDiagnosticStage(
+                    id = "input",
+                    title = "网址检查",
+                    status = DiagnosticStageStatus.FAILURE,
+                    detail = message
+                )
+            ),
+            summary = message,
+            recommendedStrategy = null,
+            recommendedTlsMode = null
+        )
+
+        if (input.isEmpty()) return@withContext invalidReport("请输入网址或域名")
+        if (uri == null || host.isBlank()) return@withContext invalidReport("网址格式无效，请输入完整域名")
+        if (scheme !in setOf("https", "http")) return@withContext invalidReport("目前仅支持 HTTP / HTTPS 网址")
+        if (uri.rawUserInfo != null) return@withContext invalidReport("网址不能包含用户名或密码")
+        if (host.contains(':')) return@withContext invalidReport("暂不支持 IPv6 字面地址，请输入域名或 IPv4 地址")
+        if (port !in 1..65535) return@withContext invalidReport("端口无效")
+
+        val isIpv4Literal = DnsPacketCodec.ipStringToInt(host) != null
+        val normalizedUrl = uri.toASCIIString()
+        val stages = mutableListOf<UrlDiagnosticStage>()
+
+        val systemDnsStart = System.currentTimeMillis()
+        val systemDnsIps = try {
+            InetAddress.getAllByName(host)
+                .mapNotNull { it.hostAddress?.substringBefore('%') }
+                .distinct()
+        } catch (_: Exception) {
+            emptyList()
+        }
+        val systemDnsLatency = System.currentTimeMillis() - systemDnsStart
+
+        val dohStart = System.currentTimeMillis()
+        val dohResults = if (isIpv4Literal) {
+            listOf(ResolvedDnsResult(host, "字面 IPv4", 0))
+        } else {
+            DoHResolver.resolveCandidates(host)
+        }
+        val dohLatency = System.currentTimeMillis() - dohStart
+        val dohIps = dohResults.map { it.ip }.toSet()
+        val systemIpv4 = systemDnsIps.filter { DnsPacketCodec.ipStringToInt(it) != null }
+        val suspiciousIps = systemIpv4.filter {
+            !isVpnFakeIp(it) && DoHResolver.isPoisonedOrBogon(it)
+        }
+        val hasFakeIp = systemIpv4.any(::isVpnFakeIp)
+        val dnsMismatch = systemIpv4.isNotEmpty() &&
+            !hasFakeIp &&
+            systemIpv4.none { it in dohIps }
+
+        val dnsStatus = when {
+            dohResults.isEmpty() -> DiagnosticStageStatus.FAILURE
+            suspiciousIps.isNotEmpty() -> DiagnosticStageStatus.WARNING
+            systemDnsIps.isEmpty() -> DiagnosticStageStatus.WARNING
+            systemIpv4.isEmpty() -> DiagnosticStageStatus.WARNING
+            dnsMismatch -> DiagnosticStageStatus.WARNING
+            else -> DiagnosticStageStatus.SUCCESS
+        }
+        val dnsDetail = when {
+            dohResults.isEmpty() ->
+                "当前 DoH 节点没有返回可用 IPv4 地址；系统 DNS：${systemDnsIps.take(3).joinToString().ifBlank { "无结果" }}"
+            suspiciousIps.isNotEmpty() ->
+                "系统 DNS 返回疑似异常/保留地址 ${suspiciousIps.take(3).joinToString()}；DoH：${dohIps.take(3).joinToString()}。这是风险信号，不单独构成污染结论。"
+            systemDnsIps.isEmpty() ->
+                "系统 DNS 未返回地址，DoH ${dohResults.first().source} 解析成功：${dohIps.take(3).joinToString()}"
+            systemIpv4.isEmpty() ->
+                "系统 DNS 未返回 IPv4 A 记录（可能仅返回 IPv6）；当前 DoH IPv4 解析成功：${dohIps.take(3).joinToString()}"
+            hasFakeIp ->
+                "系统 DNS 包含 198.18/15 保留测试网段（若当前启用 LenuLane Fake-IP，这是预期结果）；DoH：${dohIps.take(3).joinToString()}"
+            dnsMismatch ->
+                "系统 DNS：${systemIpv4.take(3).joinToString()}；DoH：${dohIps.take(3).joinToString()}。CDN/地理调度也会造成差异，不能单凭差异判定污染。"
+            else ->
+                "系统 DNS 与 DoH 结果有交集；DoH 来源：${dohResults.first().source}，地址：${dohIps.take(3).joinToString()}"
+        }
+        stages += UrlDiagnosticStage(
+            id = "dns",
+            title = "DNS 解析",
+            status = dnsStatus,
+            detail = dnsDetail,
+            latencyMs = systemDnsLatency + dohLatency
+        )
+
+        if (dohResults.isEmpty()) {
+            stages += UrlDiagnosticStage(
+                id = "tcp",
+                title = "TCP 连通性",
+                status = DiagnosticStageStatus.INFO,
+                detail = "没有可用 DoH 地址，跳过 TCP 探测"
+            )
+            stages += UrlDiagnosticStage(
+                id = "tls",
+                title = if (scheme == "https") "TLS / HTTP" else "HTTP",
+                status = DiagnosticStageStatus.INFO,
+                detail = "DNS 阶段未取得可用地址，跳过后续探测"
+            )
+            return@withContext UrlDiagnosticReport(
+                normalizedUrl, host, port, stages,
+                "DNS 阶段未取得可用地址，暂时无法继续验证 TCP 与 TLS。",
+                null, null
+            )
+        }
+
+        val tcpResults = dohResults.take(2).map { candidateIp ->
+            val started = System.currentTimeMillis()
+            val connected = probeTcp(candidateIp.ip, port, 2500)
+            Triple(candidateIp.ip, connected, System.currentTimeMillis() - started)
+        }
+        val tcpSuccesses = tcpResults.filter { it.second }
+        stages += UrlDiagnosticStage(
+            id = "tcp",
+            title = "TCP 连通性",
+            status = if (tcpSuccesses.isNotEmpty()) DiagnosticStageStatus.SUCCESS else DiagnosticStageStatus.FAILURE,
+            detail = if (tcpSuccesses.isNotEmpty()) {
+                "可连接 ${tcpSuccesses.size}/${tcpResults.size} 个 DoH 候选地址：${tcpSuccesses.joinToString { it.first }}"
+            } else {
+                "候选地址均无法连接端口 $port：${tcpResults.joinToString { it.first }}"
+            },
+            latencyMs = tcpResults.minOfOrNull { it.third }
+        )
+
+        val isHttps = scheme == "https"
+        if (tcpSuccesses.isEmpty()) {
+            stages += UrlDiagnosticStage(
+                id = "tls",
+                title = if (isHttps) "TLS / HTTP" else "HTTP",
+                status = DiagnosticStageStatus.INFO,
+                detail = "候选地址 TCP 端口 $port 均不可达，跳过后续 TLS/HTTP 握手尝试"
+            )
+            return@withContext UrlDiagnosticReport(
+                normalizedUrl = normalizedUrl,
+                host = host,
+                port = port,
+                stages = stages,
+                summary = "DoH 返回的候选地址无法建立 TCP $port 连接，请检查当前网络连通性、防火墙或切换 DoH 节点后重试。",
+                recommendedStrategy = null,
+                recommendedTlsMode = null
+            )
+        }
+
+        val probes = if (isHttps) {
+            listOf(
+                Triple("TLS 直连（无分片）", false, TlsDesyncMode.ADAPTIVE),
+                Triple("TLS 记录层分片", true, TlsDesyncMode.TLS_RECORD_SPLIT),
+                Triple("TCP 载荷层分片", true, TlsDesyncMode.TCP_SEGMENT_SPLIT)
+            )
+        } else {
+            listOf(Triple("HTTP 直连", false, RuleManager.tlsDesyncMode.value))
+        }
+
+        var recommendedStrategy: AccelerationStrategy? = null
+        var recommendedTlsMode: TlsDesyncMode? = null
+        var successfulHttpCode = 0
+        for ((label, fragment, mode) in probes) {
+            val outcome = executeWithPipeline(
+                url = normalizedUrl,
+                host = host,
+                port = port,
+                readBody = false,
+                timeoutMs = 5000L,
+                fragmentEnabled = fragment,
+                desyncMode = mode
+            )
+            val reached = outcome.error == null && outcome.httpCode > 0
+            stages += UrlDiagnosticStage(
+                id = "probe_${stages.size}",
+                title = label,
+                status = if (reached) DiagnosticStageStatus.SUCCESS else DiagnosticStageStatus.FAILURE,
+                detail = if (reached) {
+                    if (isHttps) {
+                        "HTTP ${outcome.httpCode} · ${outcome.tlsProtocol} · 证书：${outcome.certSubject}"
+                    } else {
+                        "HTTP ${outcome.httpCode}"
+                    }
+                } else {
+                    outcome.error ?: "未收到 HTTP 响应"
+                },
+                latencyMs = outcome.latencyMs
+            )
+            if (reached) {
+                successfulHttpCode = outcome.httpCode
+                if (port == 443 && isHttps && !isIpv4Literal) {
+                    recommendedStrategy = if (fragment) {
+                        AccelerationStrategy.DOH_TLS_FRAGMENT
+                    } else {
+                        AccelerationStrategy.CLEAN_DNS_DIRECT
+                    }
+                    recommendedTlsMode = if (fragment) mode else null
+                }
+                break
+            }
+        }
+
+        val summary = when {
+            successfulHttpCode == 0 ->
+                "未能完成严格 TLS/HTTP 探测。请结合 DNS 与 TCP 阶段定位问题；当前结果不足以单独断言 DNS 污染。"
+            isIpv4Literal ->
+                "目标 IPv4 地址已完成连通性探测，但域名分流规则仅适用于域名，不能为纯 IP 创建加速规则。"
+            !isHttps ->
+                "HTTP 目标可达，但没有验证 TLS；不能据此推荐 HTTPS 加速规则。"
+            port != 443 ->
+                "目标已完成 HTTP${if (isHttps) "S" else ""} 探测，但当前自定义规则仅支持 443 端口，不能直接生成对应规则。"
+            recommendedStrategy == AccelerationStrategy.CLEAN_DNS_DIRECT ->
+                "目标可通过 DoH + TCP 直连并完成严格证书校验，无需 TLS 分片。"
+            recommendedTlsMode == TlsDesyncMode.TLS_RECORD_SPLIT ->
+                "TLS 直连未成功，记录层分片完成严格证书校验。可以创建 DoH + TLS 分片规则。"
+            recommendedTlsMode == TlsDesyncMode.TCP_SEGMENT_SPLIT ->
+                "直连与记录层分片未成功，TCP 载荷分段完成严格证书校验。可以创建规则并应用 TCP 分片模式。"
+            else ->
+                "目标已完成链路探测。"
+        }
+
+        UrlDiagnosticReport(
+            normalizedUrl = normalizedUrl,
+            host = host,
+            port = port,
+            stages = stages,
+            summary = summary,
+            recommendedStrategy = recommendedStrategy,
+            recommendedTlsMode = recommendedTlsMode,
+            httpCode = successfulHttpCode
+        )
+    }
+
+    private fun isVpnFakeIp(ip: String): Boolean {
+        val value = DnsPacketCodec.ipStringToInt(ip) ?: return false
+        val first = (value ushr 24) and 0xFF
+        val second = (value ushr 16) and 0xFF
+        return first == 198 && second in 18..19
+    }
+
+    private fun probeTcp(ip: String, port: Int, timeoutMs: Int): Boolean {
+        return try {
+            Socket().use { socket ->
+                try { socket.bind(null) } catch (_: Exception) {}
+                DoHResolver.protectTcpSocket(socket)
+                socket.tcpNoDelay = true
+                socket.connect(InetSocketAddress(ip, port), timeoutMs)
+            }
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     suspend fun runFullPipelineProbe(
         targets: List<DiagnosticTarget> = defaultTargets
     ): List<DiagnosticResult> = withContext(Dispatchers.IO) {
@@ -293,7 +613,7 @@ object NetworkDiagnostics {
                     readBody = false
                 )
                 // Any HTTP status (including 3xx/403 CDN or 404 API root) proves DNS + TCP + strict TLS 1.3 succeeded
-                val reachable = outcome.httpCode in 200..499 && outcome.error == null
+                val reachable = outcome.httpCode > 0 && outcome.error == null
                 DiagnosticResult(
                     target = target,
                     resolvedIp = outcome.resolvedIp,

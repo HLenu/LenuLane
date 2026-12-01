@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools"
+    tools:targetApi="25">
+    <shortcut
+        android:shortcutId="acceleration"
+        android:enabled="true"
+        android:icon="@drawable/ic_stat_lenulane"
+        android:shortcutShortLabel="@string/shortcut_acceleration_short"
+        android:shortcutLongLabel="@string/shortcut_acceleration_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="net.steampp.wattkit"
+            android:targetClass="net.steampp.wattkit.MainActivity">
+            <extra
+                android:name="net.steampp.wattkit.extra.INITIAL_TAB"
+                android:value="1" />
+        </intent>
+    </shortcut>
+    <shortcut
+        android:shortcutId="authenticator"
+        android:enabled="true"
+        android:icon="@drawable/ic_stat_lenulane"
+        android:shortcutShortLabel="@string/shortcut_authenticator_short"
+        android:shortcutLongLabel="@string/shortcut_authenticator_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="net.steampp.wattkit"
+            android:targetClass="net.steampp.wattkit.MainActivity">
+            <extra
+                android:name="net.steampp.wattkit.extra.INITIAL_TAB"
+                android:value="2" />
+        </intent>
+    </shortcut>
+    <shortcut
+        android:shortcutId="diagnostics"
+        android:enabled="true"
+        android:icon="@drawable/ic_stat_lenulane"
+        android:shortcutShortLabel="@string/shortcut_diagnostics_short"
+        android:shortcutLongLabel="@string/shortcut_diagnostics_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="net.steampp.wattkit"
+            android:targetClass="net.steampp.wattkit.MainActivity">
+            <extra
+                android:name="net.steampp.wattkit.extra.INITIAL_TAB"
+                android:value="3" />
+        </intent>
+    </shortcut>
+</shortcuts>

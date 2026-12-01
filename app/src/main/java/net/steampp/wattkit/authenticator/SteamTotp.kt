@@ -171,11 +171,17 @@ object SteamTotp {
      * Generates a 5-character Steam Guard code from a base64-encoded shared_secret.
      */
     fun generateSteamGuardCode(sharedSecretBase64: String, timeOffset: Long = serverTimeOffset): String {
+        val currentTimeSeconds = (System.currentTimeMillis() / 1000L) + timeOffset
+        return generateSteamGuardCodeForSlice(sharedSecretBase64, currentTimeSeconds / 30L)
+    }
+
+    /**
+     * Generates a 5-character Steam Guard code for an explicit 30-second [timeSlice].
+     * Used to preview the upcoming code during the final 5 seconds of the current window.
+     */
+    fun generateSteamGuardCodeForSlice(sharedSecretBase64: String, timeSlice: Long): String {
         val secretBytes = decodeBase64(sharedSecretBase64) ?: return "ERROR"
         if (secretBytes.isEmpty()) return "ERROR"
-
-        val currentTimeSeconds = (System.currentTimeMillis() / 1000L) + timeOffset
-        val timeSlice = currentTimeSeconds / 30L
 
         val buffer = ByteBuffer.allocate(8)
         buffer.putLong(timeSlice)

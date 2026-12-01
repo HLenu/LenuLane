@@ -69,7 +69,27 @@ data class AccelerationRule(
     val mirrorHost: String? = null,
     val targetPort: Int = 443,
     val isEnabled: Boolean = true,
-    val isCustom: Boolean = false
+    val isCustom: Boolean = false,
+    val isSubscribed: Boolean = false
+)
+
+data class AccelerationProfile(
+    val id: String,
+    val name: String,
+    val description: String,
+    val enabledCategories: Set<RuleCategory>? = null,
+    val enabledRuleIds: Set<String>? = null,
+    val routingMode: RoutingMode = RoutingMode.SMART_SPLIT,
+    val appSplitMode: AppSplitMode = AppSplitMode.ALL_APPS,
+    val selectedPackages: Set<String> = emptySet(),
+    val isBuiltIn: Boolean = false
+)
+
+data class ConfigImportResult(
+    val success: Boolean,
+    val message: String,
+    val importedCustomRules: Int = 0,
+    val importedProfiles: Int = 0
 )
 
 object RuleManager {
@@ -78,6 +98,9 @@ object RuleManager {
     private const val KEY_DISABLED = "disabled_rule_ids"
     private const val KEY_STRATEGIES = "rule_strategies_json"
     private const val KEY_CUSTOM_RULES_JSON = "custom_rules_json"
+    private const val KEY_SUBSCRIBED_RULES_JSON = "subscribed_rules_json"
+    private const val KEY_CUSTOM_PROFILES_JSON = "custom_profiles_json"
+    private const val KEY_ACTIVE_PROFILE_ID = "active_profile_id"
     private const val KEY_ROUTING_MODE = "routing_mode"
     private const val KEY_DOH_PROVIDER = "doh_provider"
     private const val KEY_TLS_FRAGMENT = "tls_fragment_enabled"
@@ -89,8 +112,53 @@ object RuleManager {
     private const val KEY_UPSTREAM_PORT = "upstream_port"
     private const val KEY_UPSTREAM_SOCKS5 = "upstream_socks5"
 
+    val builtInProfiles = listOf(
+        AccelerationProfile(
+            id = "profile_all",
+            name = "全部常用",
+            description = "启用全部内置规则，日常网站依然直连",
+            enabledCategories = null,
+            enabledRuleIds = null,
+            routingMode = RoutingMode.SMART_SPLIT,
+            isBuiltIn = true
+        ),
+        AccelerationProfile(
+            id = "profile_steam",
+            name = "Steam 游戏",
+            description = "聚焦 Steam 社区/商店、游戏平台与 Mod 社区",
+            enabledCategories = setOf(RuleCategory.STEAM, RuleCategory.GAMING, RuleCategory.MODS),
+            enabledRuleIds = setOf("google_recaptcha"),
+            routingMode = RoutingMode.SMART_SPLIT,
+            isBuiltIn = true
+        ),
+        AccelerationProfile(
+            id = "profile_pixiv",
+            name = "二次元插画",
+            description = "聚焦 Pixiv 主站、pximg 原图、FANBOX 与 BOOTH",
+            enabledCategories = setOf(RuleCategory.PIXIV),
+            enabledRuleIds = setOf("google_recaptcha"),
+            routingMode = RoutingMode.SMART_SPLIT,
+            isBuiltIn = true
+        ),
+        AccelerationProfile(
+            id = "profile_dev",
+            name = "开发开源",
+            description = "聚焦 GitHub、GitLab 与常用系统工具服务",
+            enabledCategories = setOf(RuleCategory.DEV, RuleCategory.TOOLS),
+            enabledRuleIds = null,
+            routingMode = RoutingMode.SMART_SPLIT,
+            isBuiltIn = true
+        )
+    )
+
     private val lock = Any()
     private var prefs: SharedPreferences? = null
+
+    private val _profiles = MutableStateFlow<List<AccelerationProfile>>(builtInProfiles)
+    val profiles = _profiles.asStateFlow()
+
+    private val _activeProfileId = MutableStateFlow<String?>("profile_all")
+    val activeProfileId = _activeProfileId.asStateFlow()
 
     private val _routingMode = MutableStateFlow(RoutingMode.SMART_SPLIT)
     val routingMode = _routingMode.asStateFlow()
@@ -457,30 +525,24 @@ object RuleManager {
     fun initialize(context: Context) {
         val sp = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         prefs = sp
+        RuleSubscription.initialize(context)
         val disabled = sp.getStringSet(KEY_DISABLED, emptySet()) ?: emptySet()
         val strategyMap = parseStrategyMap(sp.getString(KEY_STRATEGIES, null))
-        val savedCustomRules = parseCustomRules(sp.getString(KEY_CUSTOM_RULES_JSON, null))
+        val savedCustomRules = parseRulesJson(sp.getString(KEY_CUSTOM_RULES_JSON, null), isCustom = true, isSubscribed = false)
+        val savedSubscribedRules = parseRulesJson(sp.getString(KEY_SUBSCRIBED_RULES_JSON, null), isCustom = false, isSubscribed = true)
+        val savedCustomProfiles = parseCustomProfiles(sp.getString(KEY_CUSTOM_PROFILES_JSON, null))
 
         synchronized(lock) {
-            allRules.clear()
-            allRules.addAll(savedCustomRules)
-            allRules.addAll(defaultRules)
-            for (i in allRules.indices) {
-                val r = allRules[i]
-                val enabled = r.id !in disabled
-                val customStrat = strategyMap[r.id]
-                val resolvedStrat = if (customStrat != null) {
-                    if (customStrat == AccelerationStrategy.REVERSE_PROXY_MIRROR && r.mirrorHost == null) {
-                        AccelerationStrategy.DOH_TLS_FRAGMENT
-                    } else {
-                        customStrat
-                    }
-                } else {
-                    r.strategy
-                }
-                allRules[i] = r.copy(isEnabled = enabled, strategy = resolvedStrat)
-            }
-            rebuildDomainIndexLocked()
+            rebuildAllRulesLocked(
+                customRules = savedCustomRules,
+                subscribedRules = savedSubscribedRules,
+                disabledIds = disabled,
+                strategyMap = strategyMap
+            )
+            _profiles.value = builtInProfiles + savedCustomProfiles
+            val savedProfileId = sp.getString(KEY_ACTIVE_PROFILE_ID, null)
+            _activeProfileId.value = savedProfileId?.takeIf { id -> _profiles.value.any { it.id == id } }
+                ?: if (disabled.isEmpty()) "profile_all" else null
         }
 
         _routingMode.value = RoutingMode.fromName(sp.getString(KEY_ROUTING_MODE, null))
@@ -504,6 +566,49 @@ object RuleManager {
         )
     }
 
+    private fun rebuildAllRulesLocked(
+        customRules: List<AccelerationRule>,
+        subscribedRules: List<AccelerationRule>,
+        disabledIds: Set<String>,
+        strategyMap: Map<String, AccelerationStrategy>
+    ) {
+        val subscribedById = subscribedRules.associateBy { it.id }
+        val mergedBuiltIns = defaultRules.map { base ->
+            val override = subscribedById[base.id]
+            if (override != null) {
+                override.copy(isCustom = false, isSubscribed = true)
+            } else {
+                base
+            }
+        }
+        val builtInIds = defaultRules.map { it.id }.toSet()
+        val extraSubscribed = subscribedRules
+            .filter { it.id !in builtInIds }
+            .map { it.copy(isCustom = false, isSubscribed = true) }
+
+        allRules.clear()
+        allRules.addAll(customRules.map { it.copy(isCustom = true, isSubscribed = false) })
+        allRules.addAll(extraSubscribed)
+        allRules.addAll(mergedBuiltIns)
+
+        for (i in allRules.indices) {
+            val r = allRules[i]
+            val enabled = r.id !in disabledIds
+            val customStrat = strategyMap[r.id]
+            val resolvedStrat = if (customStrat != null) {
+                if (customStrat == AccelerationStrategy.REVERSE_PROXY_MIRROR && r.mirrorHost == null) {
+                    AccelerationStrategy.DOH_TLS_FRAGMENT
+                } else {
+                    customStrat
+                }
+            } else {
+                r.strategy
+            }
+            allRules[i] = r.copy(isEnabled = enabled, strategy = resolvedStrat)
+        }
+        rebuildDomainIndexLocked()
+    }
+
     fun addCustomRule(
         name: String,
         domainInput: String,
@@ -511,11 +616,7 @@ object RuleManager {
         strategy: AccelerationStrategy = AccelerationStrategy.DOH_TLS_FRAGMENT
     ): Boolean {
         val cleanName = name.trim()
-        val domains = domainInput
-            .split(',', ';', '\n', ' ')
-            .map { it.trim().lowercase().trimEnd('.') }
-            .filter { it.isNotEmpty() && it.contains('.') }
-            .distinct()
+        val domains = parseDomainInput(domainInput)
         if (cleanName.isEmpty() || domains.isEmpty()) return false
 
         val safeStrategy = if (strategy == AccelerationStrategy.REVERSE_PROXY_MIRROR) {
@@ -536,18 +637,317 @@ object RuleManager {
         synchronized(lock) {
             allRules.add(0, customRule)
             rebuildDomainIndexLocked()
+            refreshActiveProfileLocked()
         }
         persistCustomRules()
         return true
     }
 
+    fun updateCustomRule(
+        id: String,
+        name: String,
+        domainInput: String,
+        category: RuleCategory,
+        strategy: AccelerationStrategy
+    ): Boolean {
+        val cleanName = name.trim()
+        val domains = parseDomainInput(domainInput)
+        if (cleanName.isEmpty() || domains.isEmpty()) return false
+
+        var updated = false
+        synchronized(lock) {
+            val idx = allRules.indexOfFirst { it.id == id && it.isCustom }
+            if (idx != -1) {
+                val cur = allRules[idx]
+                val safeStrategy = if (strategy == AccelerationStrategy.REVERSE_PROXY_MIRROR && cur.mirrorHost == null) {
+                    AccelerationStrategy.DOH_TLS_FRAGMENT
+                } else {
+                    strategy
+                }
+                allRules[idx] = cur.copy(
+                    name = cleanName,
+                    description = "用户自定义规则 · ${domains.joinToString(", ")}",
+                    category = category,
+                    domains = domains,
+                    strategy = safeStrategy
+                )
+                rebuildDomainIndexLocked()
+                updated = true
+            }
+        }
+        if (updated) {
+            persistCustomRules()
+            persistStrategies()
+        }
+        return updated
+    }
+
+    fun parseDomainInput(domainInput: String): List<String> = domainInput
+        .split(',', ';', '\n', ' ')
+        .map { it.trim().lowercase().trimEnd('.') }
+        .filter { it.isNotEmpty() && it.contains('.') }
+        .distinct()
+
     fun removeCustomRule(id: String) {
         synchronized(lock) {
             allRules.removeAll { it.id == id && it.isCustom }
             rebuildDomainIndexLocked()
+            refreshActiveProfileLocked()
         }
         persistCustomRules()
         persistDisabledIds()
+    }
+
+    /**
+     * Replaces the rules that came from a subscription. Rules whose id collides with a
+     * user-defined custom rule are dropped so remote content can never shadow local edits.
+     */
+    fun replaceSubscribedRules(subscribedRules: List<AccelerationRule>): Int {
+        var applied = 0
+        synchronized(lock) {
+            val currentCustom = allRules.filter { it.isCustom }
+            val customIds = currentCustom.map { it.id }.toSet()
+            val accepted = subscribedRules.filterNot { it.id in customIds }
+                .distinctBy { it.id }
+                .map { it.copy(isCustom = false, isSubscribed = true) }
+            val disabled = allRules.filter { !it.isEnabled }.map { it.id }.toSet()
+            val strategies = allRules.associate { it.id to it.strategy }
+            rebuildAllRulesLocked(
+                customRules = currentCustom,
+                subscribedRules = accepted,
+                disabledIds = disabled,
+                strategyMap = strategies
+            )
+            applied = accepted.size
+            persistSubscribedRules(accepted)
+        }
+        persistDisabledIds()
+        return applied
+    }
+
+    fun getSubscribedRules(): List<AccelerationRule> = synchronized(lock) {
+        allRules.filter { it.isSubscribed }
+    }
+
+    internal fun serializeRules(rules: List<AccelerationRule>): String = serializeRulesJson(rules)
+
+    internal fun parseSubscribedRules(raw: String): List<AccelerationRule> =
+        parseRulesJson(raw, isCustom = false, isSubscribed = true)
+
+    fun applyProfile(profileId: String): Boolean {
+        val profile = _profiles.value.firstOrNull { it.id == profileId } ?: return false
+        synchronized(lock) {
+            for (i in allRules.indices) {
+                allRules[i] = allRules[i].copy(isEnabled = profileEnables(profile, allRules[i]))
+            }
+            rebuildDomainIndexLocked()
+            _activeProfileId.value = profile.id
+        }
+        setRoutingMode(profile.routingMode)
+        if (!profile.isBuiltIn) {
+            setAppSplitConfig(profile.appSplitMode, profile.selectedPackages)
+        }
+        persistDisabledIds()
+        prefs?.edit()?.putString(KEY_ACTIVE_PROFILE_ID, profile.id)?.apply()
+        return true
+    }
+
+    private fun profileEnables(profile: AccelerationProfile, rule: AccelerationRule): Boolean =
+        (profile.enabledCategories == null && profile.enabledRuleIds == null) ||
+            profile.enabledCategories?.contains(rule.category) == true ||
+            profile.enabledRuleIds?.contains(rule.id) == true
+
+    /**
+     * Drops the active profile marker once the live enabled set no longer matches it,
+     * so the UI never claims a profile is active after manual rule edits. Call with [lock] held.
+     */
+    private fun refreshActiveProfileLocked() {
+        val current = _activeProfileId.value ?: return
+        val profile = _profiles.value.firstOrNull { it.id == current }
+        if (profile == null) {
+            _activeProfileId.value = null
+            prefs?.edit()?.remove(KEY_ACTIVE_PROFILE_ID)?.apply()
+            return
+        }
+        val expected = allRules.filter { profileEnables(profile, it) }.map { it.id }.toSet()
+        val actual = allRules.filter { it.isEnabled }.map { it.id }.toSet()
+        if (expected != actual) {
+            _activeProfileId.value = null
+            prefs?.edit()?.remove(KEY_ACTIVE_PROFILE_ID)?.apply()
+        }
+    }
+
+    fun saveCustomProfile(name: String, description: String = ""): AccelerationProfile? {
+        val cleanName = name.trim()
+        if (cleanName.isEmpty()) return null
+        val enabledIds = synchronized(lock) {
+            allRules.filter { it.isEnabled }.map { it.id }.toSet()
+        }
+        val profile = AccelerationProfile(
+            id = "profile_custom_${System.currentTimeMillis()}",
+            name = cleanName,
+            description = description.trim().ifEmpty {
+                "启用 ${enabledIds.size} 条规则 · ${_routingMode.value.displayName.substringBefore(" ")}"
+            },
+            enabledCategories = null,
+            enabledRuleIds = enabledIds,
+            routingMode = _routingMode.value,
+            appSplitMode = _appSplitMode.value,
+            selectedPackages = _selectedAppPackages.value,
+            isBuiltIn = false
+        )
+        val updated = _profiles.value + profile
+        _profiles.value = updated
+        _activeProfileId.value = profile.id
+        persistCustomProfiles(updated.filter { !it.isBuiltIn })
+        prefs?.edit()?.putString(KEY_ACTIVE_PROFILE_ID, profile.id)?.apply()
+        return profile
+    }
+
+    fun deleteCustomProfile(profileId: String): Boolean {
+        val target = _profiles.value.firstOrNull { it.id == profileId && !it.isBuiltIn } ?: return false
+        val updated = _profiles.value.filterNot { it.id == target.id }
+        _profiles.value = updated
+        if (_activeProfileId.value == target.id) {
+            _activeProfileId.value = null
+            prefs?.edit()?.remove(KEY_ACTIVE_PROFILE_ID)?.apply()
+        }
+        persistCustomProfiles(updated.filter { !it.isBuiltIn })
+        return true
+    }
+
+    fun exportConfigJson(): String {
+        val root = JSONObject()
+        root.put("format", "lenulane_config_v1")
+        root.put("exportedAt", System.currentTimeMillis())
+        root.put("routingMode", _routingMode.value.name)
+        root.put("dohProvider", _dohProvider.value.id)
+        root.put("tlsFragmentEnabled", _tlsFragmentEnabled.value)
+        root.put("tlsDesyncMode", _tlsDesyncMode.value.name)
+        root.put("appSplitMode", _appSplitMode.value.name)
+        root.put("selectedAppPackages", JSONArray(_selectedAppPackages.value.toList()))
+        val upstream = _upstreamProxy.value
+        root.put("upstreamProxy", JSONObject().apply {
+            put("enabled", upstream.enabled)
+            put("host", upstream.host)
+            put("port", upstream.port)
+            put("isSocks5", upstream.isSocks5)
+        })
+        synchronized(lock) {
+            root.put("disabledRuleIds", JSONArray(allRules.filter { !it.isEnabled }.map { it.id }))
+            val stratObj = JSONObject()
+            for (r in allRules) {
+                stratObj.put(r.id, r.strategy.name)
+            }
+            root.put("ruleStrategies", stratObj)
+            root.put("customRules", JSONArray(serializeRulesJson(allRules.filter { it.isCustom })))
+            root.put("customProfiles", JSONArray(serializeProfilesJson(_profiles.value.filter { !it.isBuiltIn })))
+        }
+        return root.toString(2)
+    }
+
+    fun importConfigJson(raw: String): ConfigImportResult {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) {
+            return ConfigImportResult(false, "配置内容为空")
+        }
+        return try {
+            val root = JSONObject(trimmed)
+            val format = root.optString("format")
+            if (format.isNotEmpty() && !format.startsWith("lenulane_config")) {
+                return ConfigImportResult(false, "不支持的配置格式：$format")
+            }
+
+            root.optString("routingMode").takeIf { it.isNotBlank() }?.let {
+                setRoutingMode(RoutingMode.fromName(it))
+            }
+            root.optString("dohProvider").takeIf { it.isNotBlank() }?.let {
+                setDoHProvider(DoHProvider.fromId(it))
+            }
+            if (root.has("tlsFragmentEnabled")) {
+                setTlsFragmentEnabled(root.optBoolean("tlsFragmentEnabled", true))
+            }
+            root.optString("tlsDesyncMode").takeIf { it.isNotBlank() }?.let {
+                setTlsDesyncMode(TlsDesyncMode.fromName(it))
+            }
+            val splitMode = AppSplitMode.fromName(root.optString("appSplitMode").takeIf { it.isNotBlank() })
+            val pkgs = mutableSetOf<String>()
+            root.optJSONArray("selectedAppPackages")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val pkg = arr.optString(i).trim()
+                    if (pkg.isNotEmpty()) pkgs += pkg
+                }
+            }
+            if (root.has("appSplitMode") || root.has("selectedAppPackages")) {
+                setAppSplitConfig(splitMode, pkgs)
+            }
+            root.optJSONObject("upstreamProxy")?.let { up ->
+                setUpstreamProxy(
+                    UpstreamProxyConfig(
+                        enabled = up.optBoolean("enabled", false),
+                        host = up.optString("host", "127.0.0.1"),
+                        port = up.optInt("port", 7890),
+                        isSocks5 = up.optBoolean("isSocks5", true)
+                    )
+                )
+            }
+
+            val importedCustomRules = root.optJSONArray("customRules")?.let {
+                parseRulesJson(it.toString(), isCustom = true, isSubscribed = false)
+            } ?: emptyList()
+
+            val disabledSet = mutableSetOf<String>()
+            root.optJSONArray("disabledRuleIds")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    arr.optString(i).takeIf { it.isNotBlank() }?.let { disabledSet += it }
+                }
+            }
+            val strategyMap = root.optJSONObject("ruleStrategies")?.let { parseStrategyMap(it.toString()) }
+                ?: emptyMap()
+            val importedProfiles = root.optJSONArray("customProfiles")?.let {
+                parseCustomProfiles(it.toString())
+            } ?: emptyList()
+
+            synchronized(lock) {
+                val existingSubscribed = allRules.filter { it.isSubscribed }
+                val existingCustomById = allRules.filter { it.isCustom }.associateBy { it.id }.toMutableMap()
+                for (rule in importedCustomRules) {
+                    existingCustomById[rule.id] = rule
+                }
+                val finalDisabled = if (root.has("disabledRuleIds")) {
+                    disabledSet
+                } else {
+                    allRules.filter { !it.isEnabled }.map { it.id }.toSet()
+                }
+                val mergedStrategies = allRules.associate { it.id to it.strategy }.toMutableMap().apply {
+                    putAll(strategyMap)
+                }
+                rebuildAllRulesLocked(
+                    customRules = existingCustomById.values.toList(),
+                    subscribedRules = existingSubscribed,
+                    disabledIds = finalDisabled,
+                    strategyMap = mergedStrategies
+                )
+                if (importedProfiles.isNotEmpty()) {
+                    val existingCustomProfiles = _profiles.value.filter { !it.isBuiltIn }.associateBy { it.id }.toMutableMap()
+                    for (p in importedProfiles) existingCustomProfiles[p.id] = p
+                    _profiles.value = builtInProfiles + existingCustomProfiles.values
+                    persistCustomProfiles(existingCustomProfiles.values.toList())
+                }
+            }
+
+            persistCustomRules()
+            persistDisabledIds()
+            persistStrategies()
+            ConfigImportResult(
+                success = true,
+                message = "配置已导入（自定义规则 ${importedCustomRules.size} 条，场景 ${importedProfiles.size} 个）",
+                importedCustomRules = importedCustomRules.size,
+                importedProfiles = importedProfiles.size
+            )
+        } catch (e: Exception) {
+            ConfigImportResult(false, "配置 JSON 解析失败：${e.message ?: "格式无效"}")
+        }
     }
 
     fun setRuleEnabled(id: String, enabled: Boolean) {
@@ -556,6 +956,7 @@ object RuleManager {
             if (idx != -1) {
                 allRules[idx] = allRules[idx].copy(isEnabled = enabled)
                 rebuildDomainIndexLocked()
+                refreshActiveProfileLocked()
             }
         }
         persistDisabledIds()
@@ -682,34 +1083,47 @@ object RuleManager {
 
     private fun persistCustomRules() {
         val sp = prefs ?: return
-        val arr = JSONArray()
-        synchronized(lock) {
-            for (rule in allRules) {
-                if (!rule.isCustom) continue
-                val obj = JSONObject().apply {
-                    put("id", rule.id)
-                    put("name", rule.name)
-                    put("category", rule.category.name)
-                    put("strategy", rule.strategy.name)
-                    val domArr = JSONArray()
-                    rule.domains.forEach { domArr.put(it) }
-                    put("domains", domArr)
-                }
-                arr.put(obj)
-            }
-        }
-        sp.edit().putString(KEY_CUSTOM_RULES_JSON, arr.toString()).apply()
+        val json = synchronized(lock) { serializeRulesJson(allRules.filter { it.isCustom }) }
+        sp.edit().putString(KEY_CUSTOM_RULES_JSON, json).apply()
     }
 
-    private fun parseCustomRules(raw: String?): List<AccelerationRule> {
+    private fun persistSubscribedRules(subscribedRules: List<AccelerationRule>) {
+        val sp = prefs ?: return
+        sp.edit().putString(KEY_SUBSCRIBED_RULES_JSON, serializeRulesJson(subscribedRules)).apply()
+    }
+
+    private fun serializeRulesJson(rules: List<AccelerationRule>): String {
+        val arr = JSONArray()
+        for (rule in rules) {
+            val domArr = JSONArray()
+            rule.domains.forEach { domArr.put(it) }
+            val obj = JSONObject().apply {
+                put("id", rule.id)
+                put("name", rule.name)
+                put("description", rule.description)
+                put("category", rule.category.name)
+                put("strategy", rule.strategy.name)
+                if (rule.mirrorHost != null) put("mirrorHost", rule.mirrorHost)
+                put("domains", domArr)
+            }
+            arr.put(obj)
+        }
+        return arr.toString()
+    }
+
+    /**
+     * Parses a JSON array of rules. Used for both user-defined custom rules and
+     * rules that arrived through a subscription, so the origin flags come from the caller.
+     */
+    private fun parseRulesJson(raw: String?, isCustom: Boolean, isSubscribed: Boolean): List<AccelerationRule> {
         if (raw.isNullOrBlank()) return emptyList()
         return try {
             val arr = JSONArray(raw)
             val list = mutableListOf<AccelerationRule>()
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
-                val id = obj.optString("id")
-                val name = obj.optString("name")
+                val id = obj.optString("id").trim()
+                val name = obj.optString("name").trim()
                 val domArr = obj.optJSONArray("domains") ?: continue
                 val domains = mutableListOf<String>()
                 for (j in 0 until domArr.length()) {
@@ -721,14 +1135,98 @@ object RuleManager {
                     ?: RuleCategory.TOOLS
                 val strat = AccelerationStrategy.fromName(obj.optString("strategy"))
                     ?: AccelerationStrategy.DOH_TLS_FRAGMENT
+                val storedDescription = obj.optString("description")
+                val description = if (isCustom || storedDescription.isBlank()) {
+                    "用户自定义规则 · ${domains.joinToString(", ")}"
+                } else {
+                    storedDescription
+                }
+                val mirror = obj.optString("mirrorHost").takeIf { it.isNotBlank() }
                 list += AccelerationRule(
                     id = id,
                     name = name,
-                    description = "用户自定义规则 · ${domains.joinToString(", ")}",
+                    description = description,
                     category = cat,
                     domains = domains,
                     strategy = strat,
-                    isCustom = true
+                    mirrorHost = mirror,
+                    isCustom = isCustom,
+                    isSubscribed = isSubscribed
+                )
+            }
+            list
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun persistCustomProfiles(customProfiles: List<AccelerationProfile>) {
+        val sp = prefs ?: return
+        sp.edit().putString(KEY_CUSTOM_PROFILES_JSON, serializeProfilesJson(customProfiles)).apply()
+    }
+
+    private fun serializeProfilesJson(profiles: List<AccelerationProfile>): String {
+        val arr = JSONArray()
+        for (p in profiles) {
+            val cats = JSONArray()
+            p.enabledCategories?.forEach { cats.put(it.name) }
+            val ids = JSONArray()
+            p.enabledRuleIds?.forEach { ids.put(it) }
+            val pkgs = JSONArray()
+            p.selectedPackages.forEach { pkgs.put(it) }
+            val obj = JSONObject().apply {
+                put("id", p.id)
+                put("name", p.name)
+                put("description", p.description)
+                put("enabledCategories", cats)
+                put("enabledRuleIds", ids)
+                put("routingMode", p.routingMode.name)
+                put("appSplitMode", p.appSplitMode.name)
+                put("selectedPackages", pkgs)
+            }
+            arr.put(obj)
+        }
+        return arr.toString()
+    }
+
+    private fun parseCustomProfiles(raw: String?): List<AccelerationProfile> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return try {
+            val arr = JSONArray(raw)
+            val list = mutableListOf<AccelerationProfile>()
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val id = obj.optString("id").trim()
+                val name = obj.optString("name").trim()
+                if (id.isBlank() || name.isBlank()) continue
+                val categories = mutableSetOf<RuleCategory>()
+                obj.optJSONArray("enabledCategories")?.let { cats ->
+                    for (j in 0 until cats.length()) {
+                        RuleCategory.entries.firstOrNull { it.name == cats.optString(j) }?.let { categories += it }
+                    }
+                }
+                val ruleIds = mutableSetOf<String>()
+                obj.optJSONArray("enabledRuleIds")?.let { ids ->
+                    for (j in 0 until ids.length()) {
+                        ids.optString(j).trim().takeIf { it.isNotBlank() }?.let { ruleIds += it }
+                    }
+                }
+                val packages = mutableSetOf<String>()
+                obj.optJSONArray("selectedPackages")?.let { pkgs ->
+                    for (j in 0 until pkgs.length()) {
+                        pkgs.optString(j).trim().takeIf { it.isNotBlank() }?.let { packages += it }
+                    }
+                }
+                list += AccelerationProfile(
+                    id = id,
+                    name = name,
+                    description = obj.optString("description"),
+                    enabledCategories = categories.ifEmpty { null },
+                    enabledRuleIds = ruleIds.ifEmpty { null },
+                    routingMode = RoutingMode.fromName(obj.optString("routingMode")),
+                    appSplitMode = AppSplitMode.fromName(obj.optString("appSplitMode")),
+                    selectedPackages = packages,
+                    isBuiltIn = false
                 )
             }
             list

@@ -2,4 +2,10 @@
     <string name="app_name">LenuLane</string>
     <string name="vpn_channel_name">LenuLane 双路径分流服务</string>
     <string name="vpn_channel_desc">维持 LenuLane 本地双路径智能分流与加速隧道后台运行</string>
+    <string name="shortcut_acceleration_short">加速</string>
+    <string name="shortcut_acceleration_long">打开 LenuLane 加速控制</string>
+    <string name="shortcut_authenticator_short">令牌</string>
+    <string name="shortcut_authenticator_long">打开 Steam Guard 令牌</string>
+    <string name="shortcut_diagnostics_short">诊断</string>
+    <string name="shortcut_diagnostics_long">打开网络诊断工具</string>
 </resources>
