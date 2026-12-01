@@ -11,6 +11,8 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -24,6 +26,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -64,8 +67,7 @@ fun PreferencesScreen(
     val lastCheckMs by RuleSubscription.lastCheckMs.collectAsStateWithLifecycle()
     val canRollback by RuleSubscription.canRollback.collectAsStateWithLifecycle()
     val stagedRuleSet by RuleSubscription.staged.collectAsStateWithLifecycle()
-    val pendingOpenSubscription by UiIntents.pendingOpenSubscription.collectAsStateWithLifecycle()
-    val pendingCheckRequested by RuleSubscription.pendingCheckRequested.collectAsStateWithLifecycle()
+    val proposedSubscriptionUrl by UiIntents.pendingSubscriptionUrl.collectAsStateWithLifecycle()
 
     var showThemeDialog by remember { mutableStateOf(false) }
     var showSubscriptionUrlDialog by remember { mutableStateOf(false) }
@@ -113,15 +115,6 @@ fun PreferencesScreen(
         }
     }
 
-    LaunchedEffect(pendingOpenSubscription, pendingCheckRequested) {
-        if (pendingOpenSubscription) {
-            UiIntents.consumeOpenSubscription()
-        }
-        if (pendingCheckRequested) {
-            RuleSubscription.consumeImmediateCheck()
-            runSubscriptionCheck()
-        }
-    }
 
     fun openBatteryOptimizationSettings() {
         val intents = listOf(
@@ -506,32 +499,19 @@ fun PreferencesScreen(
             containerColor = CupertinoColors.secondarySystemGroupedBackground,
             title = { Text("选择外观模式", fontWeight = FontWeight.Bold) },
             text = {
-                Column {
+                Column(Modifier.selectableGroup()) {
                     ThemeMode.entries.forEach { mode ->
-                        TextButton(
-                            onClick = {
-                                AppAppearance.setThemeMode(context, mode)
-                                showThemeDialog = false
-                            },
-                            modifier = Modifier.fillMaxWidth()
+                        val selected = themeMode == mode
+                        Row(
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                                .selectable(selected, role = Role.RadioButton) {
+                                    AppAppearance.setThemeMode(context, mode)
+                                }.padding(horizontal = 8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    mode.displayName,
-                                    color = if (themeMode == mode) CupertinoColors.brandPrimary else CupertinoColors.label
-                                )
-                                Spacer(modifier = Modifier.weight(1f))
-                                if (themeMode == mode) {
-                                    Icon(
-                                        imageVector = Icons.Default.Check,
-                                        contentDescription = "当前模式",
-                                        tint = CupertinoColors.brandPrimary
-                                    )
-                                }
-                            }
+                            RadioButton(selected = selected, onClick = null)
+                            Text(mode.displayName)
                         }
                     }
                 }
@@ -545,18 +525,24 @@ fun PreferencesScreen(
     }
 
     // Subscription URL Editor Dialog
-    if (showSubscriptionUrlDialog) {
-        var urlText by remember(subscriptionUrl) { mutableStateOf(subscriptionUrl.orEmpty()) }
-        var urlError by remember { mutableStateOf<String?>(null) }
+    if (showSubscriptionUrlDialog || proposedSubscriptionUrl != null) {
+        val proposedUrl = proposedSubscriptionUrl
+        var urlText by remember(subscriptionUrl, proposedUrl) { mutableStateOf(proposedUrl ?: subscriptionUrl.orEmpty()) }
+        var urlError by remember(proposedUrl) { mutableStateOf<String?>(null) }
+        fun closeEditor() {
+            showSubscriptionUrlDialog = false
+            proposedUrl?.let(UiIntents::consumeSubscriptionReview)
+        }
 
         AlertDialog(
-            onDismissRequest = { showSubscriptionUrlDialog = false },
+            onDismissRequest = { closeEditor() },
             containerColor = CupertinoColors.secondarySystemGroupedBackground,
-            title = { Text("配置规则订阅地址", fontWeight = FontWeight.Bold) },
+            title = { Text(if (proposedUrl != null) "确认规则订阅来源" else "配置规则订阅地址", fontWeight = FontWeight.Bold) },
             text = {
                 Column {
                     Text(
-                        text = "输入托管 LenuLane 规则集 JSON 的 HTTPS 地址，支持 lenulane_rules_v1 格式。",
+                        text = if (proposedUrl != null) "保存会替换当前订阅地址，并从以下位置下载规则供你审阅。"
+                        else "输入托管 LenuLane 规则集 JSON 的 HTTPS 地址。",
                         fontSize = 13.sp,
                         lineHeight = 18.sp,
                         color = CupertinoColors.secondaryLabel
@@ -580,11 +566,12 @@ fun PreferencesScreen(
             },
             confirmButton = {
                 TextButton(
+                    enabled = !isCheckingSubscription && (proposedUrl == null || urlText.isNotBlank()),
                     onClick = {
                         val trimmed = urlText.trim()
                         if (trimmed.isEmpty()) {
                             RuleSubscription.setSubscriptionUrl(null)
-                            showSubscriptionUrlDialog = false
+                            closeEditor()
                             showNotice("已清空订阅地址")
                             return@TextButton
                         }
@@ -593,7 +580,7 @@ fun PreferencesScreen(
                             urlError = err
                         } else {
                             RuleSubscription.setSubscriptionUrl(trimmed)
-                            showSubscriptionUrlDialog = false
+                            closeEditor()
                             runSubscriptionCheck()
                         }
                     }
@@ -602,7 +589,7 @@ fun PreferencesScreen(
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showSubscriptionUrlDialog = false }) {
+                TextButton(onClick = { closeEditor() }) {
                     Text("取消", color = CupertinoColors.secondaryLabel)
                 }
             }
@@ -611,7 +598,7 @@ fun PreferencesScreen(
 
     // Staged Rule Subscription Diff Preview Sheet (C5)
     stagedRuleSet?.let { staged ->
-        LaneBottomSheet(
+        if (proposedSubscriptionUrl == null && !showSubscriptionUrlDialog) LaneBottomSheet(
             onDismiss = { RuleSubscription.discardStaged() },
             title = "规则集更新预览"
         ) {
@@ -691,7 +678,7 @@ fun PreferencesScreen(
                 Spacer(modifier = Modifier.height(16.dp))
                 Button(
                     onClick = {
-                        val ok = RuleSubscription.applyStaged()
+                        val ok = RuleSubscription.applyStaged(staged)
                         showNotice(
                             if (ok) "已应用规则集 v${staged.ruleSet.version}（支持随时回滚）" else "应用规则集失败",
                             isError = !ok

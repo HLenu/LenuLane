@@ -24,11 +24,16 @@ data class SteamAccount(
     val steamId: String = ""
 )
 
+internal sealed interface BackupImportResult {
+    data class Imported(val accounts: Int) : BackupImportResult
+    data object InvalidBackup : BackupImportResult
+    data object VaultUnreadable : BackupImportResult
+    data object WriteFailed : BackupImportResult
+}
+
 /**
- * Encrypts/decrypts the Steam account secrets with a hardware-backed
- * AES-256-GCM key held in the Android Keystore. The key never leaves
- * secure hardware / TEE, so a rooted device or backup extraction alone
- * is not enough to recover the shared_secret values.
+ * Encrypts/decrypts the Steam account secrets with an AES-256-GCM key held
+ * in Android Keystore. Hardware backing depends on the device.
  */
 object KeystoreCrypto {
     private const val TAG = "KeystoreCrypto"
@@ -130,16 +135,25 @@ class AccountStorage private constructor(context: Context) {
         return readAccounts()
     }
 
-    @Synchronized
-    fun saveAccounts(accounts: List<SteamAccount>) {
+    private fun saveAccounts(accounts: List<SteamAccount>): Boolean {
         val jsonArray = JSONArray()
         for (acc in accounts) {
             jsonArray.put(accountToJson(acc))
         }
-        prefs.edit()
-            .putString(KEY_BLOB, KeystoreCrypto.encrypt(jsonArray.toString().toByteArray(Charsets.UTF_8)))
-            .remove(KEY_LEGACY_JSON) // drop any leftover plaintext
-            .apply()
+        val plain = jsonArray.toString().toByteArray(Charsets.UTF_8)
+        return try {
+            val stored = prefs.edit()
+                .putString(KEY_BLOB, KeystoreCrypto.encrypt(plain))
+                .remove(KEY_LEGACY_JSON)
+                .commit()
+            if (!stored) Log.e(TAG, "Failed to persist the encrypted token vault")
+            stored
+        } catch (e: Exception) {
+            Log.e(TAG, "Unable to write the encrypted token vault (${e.javaClass.simpleName})")
+            false
+        } finally {
+            plain.fill(0)
+        }
     }
 
     @Volatile
@@ -154,10 +168,7 @@ class AccountStorage private constructor(context: Context) {
             Log.e(TAG, "Refusing to overwrite encrypted account blob after decryption failure")
             return false
         }
-        current.removeAll { it.accountName.equals(account.accountName, ignoreCase = true) }
-        current.add(account)
-        saveAccounts(current)
-        return true
+        return saveAccounts(mergeImportedAccounts(current, listOf(account)).first)
     }
 
     @Synchronized
@@ -167,9 +178,8 @@ class AccountStorage private constructor(context: Context) {
             Log.e(TAG, "Refusing to overwrite encrypted account blob after decryption failure")
             return false
         }
-        current.removeAll { it.id == id }
-        saveAccounts(current)
-        return true
+        if (!current.removeAll { it.id == id }) return false
+        return saveAccounts(current)
     }
 
     /**
@@ -189,8 +199,7 @@ class AccountStorage private constructor(context: Context) {
         if (index == -1) return false
         if (current.any { it.id != id && it.accountName.equals(cleanName, ignoreCase = true) }) return false
         current[index] = current[index].copy(accountName = cleanName)
-        saveAccounts(current)
-        return true
+        return saveAccounts(current)
     }
 
     fun parseMaFile(jsonStr: String): SteamAccount? {
@@ -248,31 +257,27 @@ class AccountStorage private constructor(context: Context) {
     }
 
     @Synchronized
-    fun importEncryptedBackup(blob: ByteArray, passphrase: CharArray): Int {
-        val plain = PortableBackupCrypto.decrypt(blob, passphrase) ?: return 0
+    internal fun importEncryptedBackup(blob: ByteArray, passphrase: CharArray): BackupImportResult {
+        val plain = PortableBackupCrypto.decrypt(blob, passphrase) ?: return BackupImportResult.InvalidBackup
         val incoming = try {
             parseAccounts(String(plain, Charsets.UTF_8))
         } finally {
             plain.fill(0)
-        } ?: return 0
+        } ?: return BackupImportResult.InvalidBackup
 
         val validAccounts = incoming.filter {
             it.accountName.isNotBlank() && SteamTotp.isValidBase64Secret(it.sharedSecret)
         }
-        if (validAccounts.isEmpty()) return 0
+        if (validAccounts.isEmpty()) return BackupImportResult.InvalidBackup
 
         val current = readAccounts().toMutableList()
         if (lastReadDecryptFailed) {
             Log.e(TAG, "Refusing to import encrypted backup while local vault cannot be decrypted")
-            return 0
+            return BackupImportResult.VaultUnreadable
         }
 
-        for (account in validAccounts) {
-            current.removeAll { it.accountName.equals(account.accountName, ignoreCase = true) }
-            current.add(account)
-        }
-        saveAccounts(current)
-        return validAccounts.size
+        val (merged, count) = mergeImportedAccounts(current, validAccounts)
+        return if (saveAccounts(merged)) BackupImportResult.Imported(count) else BackupImportResult.WriteFailed
     }
 
     @Synchronized
@@ -308,12 +313,8 @@ class AccountStorage private constructor(context: Context) {
         }
 
         if (toImport.isEmpty()) return 0
-        for (acc in toImport) {
-            current.removeAll { it.accountName.equals(acc.accountName, ignoreCase = true) }
-            current.add(acc)
-        }
-        saveAccounts(current)
-        return toImport.size
+        val (merged, count) = mergeImportedAccounts(current, toImport)
+        return if (saveAccounts(merged)) count else 0
     }
 
     private fun readAccounts(): List<SteamAccount> {
@@ -325,7 +326,11 @@ class AccountStorage private constructor(context: Context) {
         if (blob != null) {
             val plain = KeystoreCrypto.decrypt(blob)
             if (plain != null) {
-                parseAccounts(String(plain, Charsets.UTF_8))?.let { return it }
+                try {
+                    parseAccounts(String(plain, Charsets.UTF_8))?.let { return it }
+                } finally {
+                    plain.fill(0)
+                }
             }
             // Either Keystore decryption failed or decrypted JSON was corrupted;
             // preserve the raw blob untouched and refuse destructive overwrites.
@@ -353,12 +358,21 @@ class AccountStorage private constructor(context: Context) {
     private fun parseAccounts(raw: String): List<SteamAccount>? {
         return try {
             val jsonArray = JSONArray(raw)
+            val entries = (0 until jsonArray.length()).map(jsonArray::getJSONObject)
+            val reserved = entries.mapTo(HashSet()) { it.optString("id") }
             val list = mutableListOf<SteamAccount>()
-            for (i in 0 until jsonArray.length()) {
-                val obj = jsonArray.getJSONObject(i)
+            val ids = mutableSetOf<String>()
+            for ((index, obj) in entries.withIndex()) {
+                var id = obj.optString("id")
+                if (id.isBlank() || !ids.add(id)) {
+                    var suffix = 0
+                    do {
+                        id = UUID.nameUUIDFromBytes("account:$index:${suffix++}".toByteArray()).toString()
+                    } while (id in reserved || !ids.add(id))
+                }
                 list.add(
                     SteamAccount(
-                        id = obj.optString("id").ifBlank { UUID.randomUUID().toString() },
+                        id = id,
                         accountName = obj.optString("account_name", "Steam User"),
                         sharedSecret = obj.optString("shared_secret", ""),
                         identitySecret = obj.optString("identity_secret", ""),
@@ -371,4 +385,20 @@ class AccountStorage private constructor(context: Context) {
             null
         }
     }
+}
+
+/** Incoming IDs are file data. Only a matching local account can keep its existing row ID. */
+internal fun mergeImportedAccounts(current: List<SteamAccount>, incoming: List<SteamAccount>): Pair<List<SteamAccount>, Int> {
+    val byName = java.util.TreeMap<String, SteamAccount>(String.CASE_INSENSITIVE_ORDER)
+    current.forEach { byName[it.accountName] = it }
+    val replacements = java.util.TreeMap<String, SteamAccount>(String.CASE_INSENSITIVE_ORDER)
+    val ordered = LinkedHashMap<String, SteamAccount>()
+    for (account in incoming) {
+        val existing = replacements[account.accountName] ?: byName[account.accountName]
+        val updated = account.copy(id = existing?.id ?: UUID.randomUUID().toString())
+        replacements[account.accountName] = updated
+        ordered.remove(updated.id)
+        ordered[updated.id] = updated
+    }
+    return (current.filterNot { replacements.containsKey(it.accountName) } + ordered.values) to ordered.size
 }

@@ -212,6 +212,7 @@ object RuleSubscription {
 
     private val stateLock = Any()
     private var prefs: SharedPreferences? = null
+    private var checkGeneration = 0L
 
     private val _subscriptionUrl = MutableStateFlow<String?>(null)
     val subscriptionUrl = _subscriptionUrl.asStateFlow()
@@ -233,10 +234,6 @@ object RuleSubscription {
 
     private val _staged = MutableStateFlow<StagedRuleSet?>(null)
     val staged = _staged.asStateFlow()
-
-    /** Set by `lenulane://rules?url=` imports so the subscription UI runs one check when it opens. */
-    private val _pendingCheckRequested = MutableStateFlow(false)
-    val pendingCheckRequested = _pendingCheckRequested.asStateFlow()
 
     fun initialize(context: Context) {
         synchronized(stateLock) {
@@ -262,6 +259,8 @@ object RuleSubscription {
             return "订阅地址格式无效"
         }
         if (uri.scheme?.lowercase() != "https") return "订阅地址必须使用 https://"
+        if (uri.rawUserInfo != null) return "订阅地址不能包含用户名或密码"
+        if (uri.port != -1 && uri.port !in 1..65535) return "订阅地址端口无效"
         val host = uri.host
         if (host.isNullOrBlank()) return "订阅地址缺少主机名"
         return null
@@ -272,6 +271,7 @@ object RuleSubscription {
         val normalized = rawUrl?.trim()?.takeIf { it.isNotEmpty() }
         if (normalized != null && validateUrl(normalized) != null) return
         synchronized(stateLock) {
+            checkGeneration++
             _subscriptionUrl.value = normalized
             _staged.value = null
             prefs?.edit()?.apply {
@@ -280,37 +280,35 @@ object RuleSubscription {
         }
     }
 
-    fun requestImmediateCheck() {
-        _pendingCheckRequested.value = true
-    }
-
-    fun consumeImmediateCheck() {
-        _pendingCheckRequested.value = false
-    }
-
     fun discardStaged() {
         _staged.value = null
     }
 
     suspend fun checkForUpdates(): RuleSetStageResult {
-        val url = synchronized(stateLock) { _subscriptionUrl.value }
-            ?: return RuleSetStageResult.Rejected("尚未配置订阅地址")
+        val (url, generation) = synchronized(stateLock) {
+            val configuredUrl = _subscriptionUrl.value ?: return RuleSetStageResult.Rejected("尚未配置订阅地址")
+            _staged.value = null
+            configuredUrl to ++checkGeneration
+        }
         return withContext(Dispatchers.IO) {
             val checkedAt = System.currentTimeMillis()
-            val host = try {
-                URI(url).host
+            val endpoint = try {
+                URI(url)
             } catch (e: Exception) {
-                null
+                return@withContext RuleSetStageResult.Rejected("订阅地址格式无效")
             }
+            val host = endpoint.host
             if (host.isNullOrBlank()) return@withContext RuleSetStageResult.Rejected("订阅地址缺少主机名")
 
             val outcome = NetworkDiagnostics.executeWithPipeline(
                 url = url,
                 host = host,
+                port = endpoint.port.takeIf { it != -1 } ?: 443,
                 readBody = true,
                 timeoutMs = 10_000L
             )
             synchronized(stateLock) {
+                if (generation != checkGeneration) return@withContext RuleSetStageResult.Rejected("订阅来源已变更，请重新检查")
                 _lastCheckMs.value = checkedAt
                 prefs?.edit()?.putLong(KEY_LAST_CHECK, checkedAt)?.apply()
             }
@@ -323,24 +321,27 @@ object RuleSubscription {
                 return@withContext RuleSetStageResult.Rejected("下载失败：HTTP ${outcome.httpCode}")
             }
 
-            when (val decoded = RuleSetCodec.decode(outcome.bodyText, publisherPublicKey)) {
-                is RuleSetCodec.DecodeResult.Failure -> RuleSetStageResult.Rejected(decoded.reason)
-                is RuleSetCodec.DecodeResult.Success -> {
-                    val ruleSet = decoded.ruleSet
-                    val diff = diffAgainstCurrent(ruleSet.rules)
-                    val installed = _installedVersion.value
-                    if (ruleSet.version <= installed && diff.isEmpty) {
-                        _staged.value = null
-                        return@withContext RuleSetStageResult.UpToDate(installed)
+            val decoded = RuleSetCodec.decode(outcome.bodyText, publisherPublicKey)
+            synchronized(stateLock) {
+                if (generation != checkGeneration) return@synchronized RuleSetStageResult.Rejected("订阅来源已变更，请重新检查")
+                when (decoded) {
+                    is RuleSetCodec.DecodeResult.Failure -> RuleSetStageResult.Rejected(decoded.reason)
+                    is RuleSetCodec.DecodeResult.Success -> {
+                        val ruleSet = decoded.ruleSet
+                        val diff = diffAgainstCurrent(ruleSet.rules)
+                        val installed = _installedVersion.value
+                        if (ruleSet.version <= installed && diff.isEmpty) {
+                            return@synchronized RuleSetStageResult.UpToDate(installed)
+                        }
+                        val staged = StagedRuleSet(
+                            ruleSet = ruleSet,
+                            trust = decoded.trust,
+                            diff = diff,
+                            fromVersion = installed
+                        )
+                        _staged.value = staged
+                        RuleSetStageResult.Staged(staged)
                     }
-                    val staged = StagedRuleSet(
-                        ruleSet = ruleSet,
-                        trust = decoded.trust,
-                        diff = diff,
-                        fromVersion = installed
-                    )
-                    _staged.value = staged
-                    RuleSetStageResult.Staged(staged)
                 }
             }
         }
@@ -371,9 +372,9 @@ object RuleSubscription {
             a.domains == b.domains
 
     /** Applies the staged rule set. The previously installed set is kept so [rollback] can restore it. */
-    fun applyStaged(): Boolean {
-        val staged = _staged.value ?: return false
+    fun applyStaged(expected: StagedRuleSet): Boolean {
         synchronized(stateLock) {
+            val staged = _staged.value?.takeIf { it === expected } ?: return false
             val backupJson = RuleManager.serializeRules(RuleManager.getSubscribedRules())
             val applied = RuleManager.replaceSubscribedRules(staged.ruleSet.rules)
             if (applied == 0) return false
@@ -419,6 +420,7 @@ object RuleSubscription {
     /** Removes the address and (optionally) every rule that came from the subscription. */
     fun clearSubscription(removeRules: Boolean) {
         synchronized(stateLock) {
+            checkGeneration++
             _subscriptionUrl.value = null
             _staged.value = null
             if (removeRules) {

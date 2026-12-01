@@ -27,10 +27,7 @@ object DnsPacketCodec {
         if (length < 12 || length > packet.size) return null
         val txId = u16(packet, 0)
         val flags = u16(packet, 2)
-        // Must be a standard query (QR == 0)
-        if ((flags and 0x8000) != 0) return null
-        val qdCount = u16(packet, 4)
-        if (qdCount < 1) return null
+        if ((flags and 0xF800) != 0 || u16(packet, 4) != 1) return null
 
         val nameResult = readName(packet, 12, length) ?: return null
         val qName = nameResult.first.lowercase().trimEnd('.')
@@ -47,6 +44,15 @@ object DnsPacketCodec {
             qClass = qClass,
             questionEndOffset = afterName + 4
         )
+    }
+
+    fun matchesResponse(question: DnsQuestion, packet: ByteArray, length: Int = packet.size): Boolean {
+        if (length !in 12..packet.size || u16(packet, 0) != question.transactionId) return false
+        val flags = u16(packet, 2)
+        if ((flags and 0xF800) != 0x8000 || u16(packet, 4) != 1) return false
+        val (name, end) = readName(packet, 12, length) ?: return false
+        return end + 4 <= length && name.equals(question.qName, ignoreCase = true) &&
+            u16(packet, end) == question.qType && u16(packet, end + 2) == question.qClass
     }
 
     fun buildQuery(domain: String, qType: Int = TYPE_A, transactionId: Int = 0x1234): ByteArray {
@@ -140,10 +146,10 @@ object DnsPacketCodec {
     /**
      * Extracts all IPv4 A records (ipInt, ttlSeconds) from a DNS response packet.
      */
-    fun extractARecords(packet: ByteArray, length: Int = packet.size): List<Pair<Int, Int>> {
+    fun extractARecords(packet: ByteArray, length: Int = packet.size, answerHost: String? = null): List<Pair<Int, Int>> {
         if (length < 12 || length > packet.size) return emptyList()
         val flags = u16(packet, 2)
-        if ((flags and 0x8000) == 0 || (flags and 0x000F) != 0) return emptyList()
+        if ((flags and 0x8000) == 0 || (flags and 0x020F) != 0) return emptyList()
 
         val qdCount = u16(packet, 4)
         val anCount = u16(packet, 6)
@@ -156,11 +162,13 @@ object DnsPacketCodec {
             if (cursor > length) return emptyList()
         }
 
-        val results = mutableListOf<Pair<Int, Int>>()
+        val addresses = mutableListOf<Pair<String, Pair<Int, Int>>>()
+        val aliases = mutableMapOf<String, String>()
         for (i in 0 until anCount) {
-            val nameRes = readName(packet, cursor, length) ?: break
+            val nameRes = readName(packet, cursor, length) ?: return emptyList()
+            val owner = nameRes.first.lowercase()
             cursor = nameRes.second
-            if (cursor + 10 > length) break
+            if (cursor + 10 > length) return emptyList()
             val rType = u16(packet, cursor)
             val rClass = u16(packet, cursor + 2)
             val ttl = ((packet[cursor + 4].toInt() and 0xFF) shl 24) or
@@ -169,18 +177,30 @@ object DnsPacketCodec {
                 (packet[cursor + 7].toInt() and 0xFF)
             val rdLength = u16(packet, cursor + 8)
             cursor += 10
-            if (cursor + rdLength > length) break
+            if (cursor + rdLength > length) return emptyList()
 
             if (rType == TYPE_A && rClass == CLASS_IN && rdLength == 4) {
                 val ipInt = ((packet[cursor].toInt() and 0xFF) shl 24) or
                     ((packet[cursor + 1].toInt() and 0xFF) shl 16) or
                     ((packet[cursor + 2].toInt() and 0xFF) shl 8) or
                     (packet[cursor + 3].toInt() and 0xFF)
-                results += ipInt to ttl.coerceIn(10, 3600)
+                addresses += owner to (ipInt to ttl.coerceIn(10, 3600))
+            } else if (answerHost != null && rType == 5 && rClass == CLASS_IN) {
+                val (target, end) = readName(packet, cursor, length) ?: return emptyList()
+                if (end != cursor + rdLength || aliases.put(owner, target.lowercase()) != null) {
+                    return emptyList()
+                }
             }
             cursor += rdLength
         }
-        return results
+        if (answerHost == null) return addresses.map { it.second }
+        val seen = mutableSetOf<String>()
+        var canonical = answerHost.lowercase()
+        while (seen.add(canonical)) {
+            canonical = aliases[canonical]
+                ?: return addresses.filter { it.first == canonical }.map { it.second }
+        }
+        return emptyList()
     }
 
     fun ipIntToString(ipInt: Int): String =

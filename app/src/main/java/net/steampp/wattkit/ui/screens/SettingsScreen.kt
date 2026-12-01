@@ -692,7 +692,7 @@ fun SettingsScreen(
         }
 
         item {
-            Spacer(modifier = Modifier.height(120.dp))
+            Spacer(modifier = Modifier.height(20.dp))
         }
     }
 

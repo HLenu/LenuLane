@@ -1,23 +1,14 @@
 package net.steampp.wattkit.ui.cupertino
 
-import androidx.compose.animation.core.*
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.ErrorOutline
@@ -26,6 +17,13 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
@@ -34,15 +32,17 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.scale
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -52,9 +52,6 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
-/**
- * Standard iOS Switch (51dp x 31dp, thumb 27dp, spring transition)
- */
 @Composable
 fun CupertinoSwitch(
     checked: Boolean,
@@ -62,53 +59,19 @@ fun CupertinoSwitch(
     modifier: Modifier = Modifier,
     enabled: Boolean = true
 ) {
-    val haptic = LocalHapticFeedback.current
-    val interactionSource = remember { MutableInteractionSource() }
-    val isPressed by interactionSource.collectIsPressedAsState()
-
-    val trackColor = if (checked) CupertinoColors.brandPrimary else CupertinoColors.systemGray4
-    val thumbOffset by animateDpAsState(
-        targetValue = if (checked) 22.dp else 2.dp,
-        animationSpec = spring(
-            dampingRatio = 0.8f,
-            stiffness = 500f
-        ),
-        label = "thumb_offset"
-    )
-
-    val thumbWidth by animateDpAsState(
-        targetValue = if (isPressed) CupertinoTokens.Size.switchPressedThumb else CupertinoTokens.Size.switchThumb,
-        animationSpec = spring(dampingRatio = 0.8f, stiffness = 500f),
-        label = "thumb_width"
-    )
-
-    Box(
-        modifier = modifier
-            .size(width = CupertinoTokens.Size.switchWidth, height = CupertinoTokens.Size.switchHeight)
-            .clip(CircleShape)
-            .background(trackColor)
-            .toggleable(
-                value = checked,
-                interactionSource = interactionSource,
-                indication = null,
-                enabled = enabled && onCheckedChange != null,
-                role = Role.Switch,
-                onValueChange = { next ->
-                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    onCheckedChange?.invoke(next)
-                }
-            ),
-        contentAlignment = Alignment.CenterStart
-    ) {
-        Box(
-            modifier = Modifier
-                .offset(x = thumbOffset)
-                .size(width = thumbWidth, height = CupertinoTokens.Size.switchThumb)
-                .shadow(elevation = 3.dp, shape = CircleShape)
-                .clip(CircleShape)
-                .background(Color.White)
+    Switch(
+        checked = checked,
+        onCheckedChange = onCheckedChange,
+        modifier = modifier,
+        enabled = enabled,
+        colors = SwitchDefaults.colors(
+            checkedTrackColor = CupertinoColors.brandPrimary,
+            checkedThumbColor = CupertinoColors.onBrandPrimary,
+            uncheckedTrackColor = CupertinoColors.tertiarySystemFill,
+            uncheckedThumbColor = CupertinoColors.tertiaryLabel,
+            uncheckedBorderColor = CupertinoColors.tertiaryLabel
         )
-    }
+    )
 }
 
 /**
@@ -126,12 +89,15 @@ fun CupertinoSection(
     Column(modifier = modifier.fillMaxWidth()) {
         if (title != null) {
             Text(
-                text = title.uppercase(),
+                text = title,
                 fontSize = 12.sp,
-                fontWeight = FontWeight.Medium,
+                fontWeight = FontWeight.SemiBold,
                 color = CupertinoColors.secondaryLabel,
-                letterSpacing = 0.5.sp,
-                modifier = Modifier.padding(start = CupertinoTokens.Spacing.large, bottom = CupertinoTokens.Spacing.sectionHeaderBottom, top = CupertinoTokens.Spacing.large)
+                modifier = Modifier.semantics { heading() }.padding(
+                    start = CupertinoTokens.Spacing.large,
+                    bottom = CupertinoTokens.Spacing.sectionHeaderBottom,
+                    top = CupertinoTokens.Spacing.large
+                )
             )
         }
 
@@ -181,21 +147,20 @@ fun CupertinoCell(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .heightIn(min = 48.dp)
                 .padding(horizontal = CupertinoTokens.Spacing.large, vertical = CupertinoTokens.Spacing.cellVertical),
             verticalAlignment = Alignment.CenterVertically
         ) {
             if (icon != null) {
                 Box(
                     modifier = Modifier
-                        .size(CupertinoTokens.Size.iconContainer)
-                        .clip(RoundedCornerShape(CupertinoTokens.Radius.small))
-                        .background(iconBackgroundColor),
+                        .size(CupertinoTokens.Size.iconContainer),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
                         imageVector = icon,
                         contentDescription = null,
-                        tint = CupertinoColors.foregroundFor(iconBackgroundColor),
+                        tint = iconBackgroundColor,
                         modifier = Modifier.size(18.dp)
                     )
                 }
@@ -245,8 +210,8 @@ fun CupertinoCell(
 fun CupertinoSearchField(
     value: String,
     onValueChange: (String) -> Unit,
-    placeholder: String = "搜索",
     modifier: Modifier = Modifier,
+    placeholder: String = "搜索",
     showSearchIcon: Boolean = true
 ) {
     Box(
@@ -255,7 +220,7 @@ fun CupertinoSearchField(
             .heightIn(min = CupertinoTokens.Size.searchFieldHeight)
             .clip(RoundedCornerShape(CupertinoTokens.Radius.medium))
             .background(CupertinoColors.tertiarySystemFill)
-            .padding(horizontal = CupertinoTokens.Spacing.searchInset, vertical = 6.dp),
+            .padding(horizontal = CupertinoTokens.Spacing.searchInset),
         contentAlignment = Alignment.CenterStart
     ) {
         Row(
@@ -267,7 +232,7 @@ fun CupertinoSearchField(
                     imageVector = Icons.Default.Search,
                     contentDescription = null,
                     tint = CupertinoColors.secondaryLabel,
-                    modifier = Modifier.size(16.dp)
+                    modifier = Modifier.size(18.dp)
                 )
                 Spacer(modifier = Modifier.width(6.dp))
             }
@@ -280,7 +245,7 @@ fun CupertinoSearchField(
                     color = CupertinoColors.label
                 ),
                 cursorBrush = SolidColor(CupertinoColors.systemBlue),
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.weight(1f).semantics { contentDescription = placeholder },
                 decorationBox = { innerTextField ->
                     if (value.isEmpty()) {
                         Text(
@@ -295,20 +260,8 @@ fun CupertinoSearchField(
                 }
             )
             if (value.isNotEmpty()) {
-                Box(
-                    modifier = Modifier
-                        .size(16.dp)
-                        .clip(CircleShape)
-                        .background(CupertinoColors.systemGray3)
-                        .clickable { onValueChange("") },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Clear,
-                        contentDescription = "清除",
-                        tint = CupertinoColors.systemBackground,
-                        modifier = Modifier.size(12.dp)
-                    )
+                IconButton(onClick = { onValueChange("") }) {
+                    Icon(Icons.Default.Clear, contentDescription = "清除搜索", tint = CupertinoColors.secondaryLabel)
                 }
             }
         }
@@ -334,7 +287,9 @@ fun CupertinoPageHeader(
             fontSize = CupertinoTokens.Typography.pageTitle,
             fontWeight = FontWeight.Bold,
             color = CupertinoColors.label,
-            letterSpacing = (-0.5).sp
+            lineHeight = 36.sp,
+            letterSpacing = (-0.5).sp,
+            modifier = Modifier.semantics { heading() }
         )
         if (subtitle != null) {
             Spacer(modifier = Modifier.height(CupertinoTokens.Spacing.pageSubtitleGap))
@@ -368,136 +323,51 @@ fun LaneTextField(
     showPasteButton: Boolean = false
 ) {
     var secretVisible by remember(isSecret) { mutableStateOf(false) }
-    val clipboardManager = LocalClipboardManager.current
-    val haptic = LocalHapticFeedback.current
-    val borderColor = if (errorText != null) CupertinoColors.systemRed else CupertinoColors.cardBorder
-
-    Column(modifier = modifier.fillMaxWidth()) {
-        if (!label.isNullOrBlank()) {
-            Text(
-                text = label,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Medium,
-                color = if (errorText != null) CupertinoColors.systemRed else CupertinoColors.secondaryLabel
-            )
-            Spacer(modifier = Modifier.height(4.dp))
-        }
-
-        Surface(
-            shape = RoundedCornerShape(CupertinoTokens.Radius.medium),
-            color = CupertinoColors.tertiarySystemFill,
-            border = BorderStroke(if (errorText != null) 1.dp else 0.5.dp, borderColor),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Row(
-                verticalAlignment = if (singleLine) Alignment.CenterVertically else Alignment.Top,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 42.dp)
-                    .padding(horizontal = 12.dp, vertical = 10.dp)
-            ) {
-                BasicTextField(
-                    value = value,
-                    onValueChange = onValueChange,
-                    singleLine = singleLine,
-                    minLines = minLines,
-                    maxLines = maxLines,
-                    keyboardOptions = keyboardOptions,
-                    visualTransformation = if (isSecret && !secretVisible) {
-                        PasswordVisualTransformation()
-                    } else {
-                        VisualTransformation.None
-                    },
-                    textStyle = TextStyle(
-                        fontSize = 14.sp,
-                        lineHeight = 20.sp,
-                        color = CupertinoColors.label
-                    ),
-                    cursorBrush = SolidColor(CupertinoColors.brandPrimary),
-                    modifier = Modifier.weight(1f),
-                    decorationBox = { innerTextField ->
-                        if (value.isEmpty() && placeholder.isNotEmpty()) {
-                            Text(
-                                text = placeholder,
-                                fontSize = 14.sp,
-                                lineHeight = 20.sp,
-                                maxLines = if (singleLine) 1 else 3,
-                                overflow = TextOverflow.Ellipsis,
-                                color = CupertinoColors.tertiaryLabel
-                            )
-                        }
-                        innerTextField()
-                    }
-                )
-
-                if (showPasteButton) {
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Icon(
-                        imageVector = Icons.Default.ContentPaste,
-                        contentDescription = "从剪贴板粘贴",
-                        tint = CupertinoColors.brandPrimary,
-                        modifier = Modifier
-                            .size(20.dp)
-                            .clip(CircleShape)
-                            .clickable {
-                                val pasted = clipboardManager.getText()?.text
-                                if (!pasted.isNullOrEmpty()) {
-                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    onValueChange(pasted)
-                                }
-                            }
-                    )
-                }
-
-                if (isSecret) {
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Icon(
-                        imageVector = if (secretVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility,
-                        contentDescription = if (secretVisible) "隐藏内容" else "显示内容",
-                        tint = CupertinoColors.secondaryLabel,
-                        modifier = Modifier
-                            .size(20.dp)
-                            .clip(CircleShape)
-                            .clickable { secretVisible = !secretVisible }
-                    )
-                }
-
-                if (value.isNotEmpty()) {
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Box(
-                        modifier = Modifier
-                            .size(18.dp)
-                            .clip(CircleShape)
-                            .background(CupertinoColors.systemGray3)
-                            .clickable { onValueChange("") },
-                        contentAlignment = Alignment.Center
-                    ) {
+    val clipboard = LocalClipboardManager.current
+    OutlinedTextField(
+        value = value,
+        onValueChange = onValueChange,
+        modifier = modifier.fillMaxWidth(),
+        singleLine = singleLine,
+        minLines = minLines,
+        maxLines = maxLines,
+        label = label?.let { { Text(it) } },
+        placeholder = { Text(placeholder, maxLines = if (singleLine) 1 else 3, overflow = TextOverflow.Ellipsis) },
+        supportingText = errorText?.let { { Text(it) } },
+        isError = !errorText.isNullOrBlank(),
+        keyboardOptions = keyboardOptions,
+        visualTransformation = if (isSecret && !secretVisible) PasswordVisualTransformation() else VisualTransformation.None,
+        shape = MaterialTheme.shapes.medium,
+        trailingIcon = when {
+            isSecret -> {
+                {
+                    IconButton(onClick = { secretVisible = !secretVisible }) {
                         Icon(
-                            imageVector = Icons.Default.Clear,
-                            contentDescription = "清除输入",
-                            tint = CupertinoColors.systemBackground,
-                            modifier = Modifier.size(12.dp)
+                            if (secretVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                            contentDescription = if (secretVisible) "隐藏内容" else "显示内容"
                         )
                     }
                 }
             }
+            showPasteButton -> {
+                {
+                    IconButton(onClick = { clipboard.getText()?.text?.let(onValueChange) }) {
+                        Icon(Icons.Default.ContentPaste, contentDescription = "从剪贴板粘贴")
+                    }
+                }
+            }
+            value.isNotEmpty() -> {
+                {
+                    IconButton(onClick = { onValueChange("") }) {
+                        Icon(Icons.Default.Clear, contentDescription = "清除输入")
+                    }
+                }
+            }
+            else -> null
         }
-
-        if (!errorText.isNullOrBlank()) {
-            Spacer(modifier = Modifier.height(4.dp))
-            Text(
-                text = errorText,
-                fontSize = 11.sp,
-                lineHeight = 15.sp,
-                color = CupertinoColors.systemRed
-            )
-        }
-    }
+    )
 }
 
-/**
- * iOS Pill Filter Tag
- */
 @Composable
 fun CupertinoFilterPill(
     text: String,
@@ -505,29 +375,18 @@ fun CupertinoFilterPill(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val haptic = LocalHapticFeedback.current
-    Box(
-        modifier = modifier
-            .clip(CircleShape)
-            .background(
-                if (isSelected) CupertinoColors.brandPrimary else CupertinoColors.tertiarySystemFill
-            )
-            .clickable {
-                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                onClick()
-            }
-            .padding(horizontal = CupertinoTokens.Spacing.pillHorizontal, vertical = CupertinoTokens.Spacing.pillVertical),
-        contentAlignment = Alignment.Center
-    ) {
-        Text(
-            text = text,
-            fontSize = 13.sp,
-            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
-            color = if (isSelected) CupertinoColors.onBrandPrimary else CupertinoColors.secondaryLabel
+    FilterChip(
+        selected = isSelected,
+        onClick = onClick,
+        label = { Text(text) },
+        modifier = modifier,
+        shape = MaterialTheme.shapes.small,
+        colors = FilterChipDefaults.filterChipColors(
+            selectedContainerColor = CupertinoColors.brandContainer,
+            selectedLabelColor = CupertinoColors.brandOnContainer
         )
-    }
+    )
 }
-
 
 /**
  * Shared bottom sheet: drag-to-dismiss and back handling come from ModalBottomSheet,
@@ -545,7 +404,7 @@ fun LaneBottomSheet(
         onDismissRequest = onDismiss,
         modifier = modifier,
         containerColor = CupertinoColors.secondarySystemGroupedBackground,
-        scrimColor = CupertinoColors.label.copy(alpha = 0.32f),
+        scrimColor = MaterialTheme.colorScheme.scrim.copy(alpha = 0.50f),
         shape = RoundedCornerShape(
             topStart = CupertinoTokens.Radius.sheet,
             topEnd = CupertinoTokens.Radius.sheet
@@ -666,15 +525,11 @@ fun LaneInlineNotice(
     modifier: Modifier = Modifier,
     isError: Boolean = false
 ) {
-    AnimatedVisibility(
-        visible = !message.isNullOrBlank(),
-        enter = expandVertically() + fadeIn(),
-        exit = shrinkVertically() + fadeOut(),
-        modifier = modifier
-    ) {
+    if (!message.isNullOrBlank()) {
         Row(
-            modifier = Modifier
+            modifier = modifier
                 .fillMaxWidth()
+                .semantics { liveRegion = LiveRegionMode.Polite }
                 .padding(top = CupertinoTokens.Spacing.small)
                 .clip(RoundedCornerShape(CupertinoTokens.Radius.medium))
                 .background(
@@ -692,7 +547,7 @@ fun LaneInlineNotice(
             )
             Spacer(modifier = Modifier.width(CupertinoTokens.Spacing.small))
             Text(
-                text = message.orEmpty(),
+                text = message,
                 fontSize = 13.sp,
                 lineHeight = 18.sp,
                 color = if (isError) CupertinoColors.systemRed else CupertinoColors.label

@@ -16,22 +16,9 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.compose.animation.*
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.spring
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
@@ -41,11 +28,6 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.scale
-import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -62,7 +44,6 @@ import net.steampp.wattkit.ui.cupertino.CupertinoColors
 import net.steampp.wattkit.ui.cupertino.CupertinoTokens
 import net.steampp.wattkit.ui.cupertino.LaneBottomSheet
 import net.steampp.wattkit.ui.cupertino.LaneSheetAction
-import net.steampp.wattkit.ui.cupertino.liquidGlass
 import net.steampp.wattkit.ui.screens.AccelerationScreen
 import net.steampp.wattkit.ui.screens.AuthenticatorScreen
 import net.steampp.wattkit.ui.screens.HomeScreen
@@ -86,6 +67,8 @@ class MainActivity : FragmentActivity() {
         private const val RC_VPN_CONSENT = 4202
         const val RC_CREATE_DOCUMENT = 4203
         const val RC_OPEN_DOCUMENT = 4204
+        private const val STATE_TAB = "selected_tab"
+        private const val STATE_PREFS = "show_preferences"
         private const val TAG = "MainActivity"
     }
 
@@ -101,6 +84,7 @@ class MainActivity : FragmentActivity() {
             onResult(true)
             return
         }
+        if (onNotificationPermissionResult != null) return
         onNotificationPermissionResult = onResult
         ActivityCompat.requestPermissions(
             this,
@@ -110,6 +94,7 @@ class MainActivity : FragmentActivity() {
     }
 
     fun requestVpnConsentThen(onResult: (Boolean) -> Unit) {
+        if (onVpnConsentResult != null) return
         val prepareIntent = VpnService.prepare(this)
         if (prepareIntent == null) {
             onResult(true)
@@ -206,9 +191,7 @@ class MainActivity : FragmentActivity() {
             Toast.makeText(this, error, Toast.LENGTH_LONG).show()
             return true
         }
-        RuleSubscription.setSubscriptionUrl(url)
-        RuleSubscription.requestImmediateCheck()
-        UiIntents.requestOpenSubscription()
+        UiIntents.requestSubscriptionReview(url)
         selectedTabState.intValue = 3
         overlayState.value = MainOverlay.PREFERENCES
         return true
@@ -217,12 +200,12 @@ class MainActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         AppAppearance.initialize(this)
-        selectedTabState.intValue = intent.readInitialTab(0)
-        handleDeepLink(intent)
+        selectedTabState.intValue = savedInstanceState?.getInt(STATE_TAB) ?: intent.readInitialTab(0)
+        if (savedInstanceState?.getBoolean(STATE_PREFS) == true) overlayState.value = MainOverlay.PREFERENCES
+        if (savedInstanceState == null) handleDeepLink(intent)
         val systemDark = (resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
             android.content.res.Configuration.UI_MODE_NIGHT_YES
         val initialDark = AppAppearance.themeMode.value.resolve(systemDark)
-        CupertinoColors.isDark = initialDark
         enableEdgeToEdge(
             statusBarStyle = if (initialDark) {
                 SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
@@ -250,8 +233,15 @@ class MainActivity : FragmentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         if (!handleDeepLink(intent)) {
+            if (intent.hasExtra(EXTRA_INITIAL_TAB)) overlayState.value = null
             selectedTabState.intValue = intent.readInitialTab(selectedTabState.intValue)
         }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putInt(STATE_TAB, selectedTabState.intValue)
+        outState.putBoolean(STATE_PREFS, overlayState.value == MainOverlay.PREFERENCES)
     }
 }
 
@@ -296,7 +286,15 @@ fun WattKitCupertinoApp(
             action = WattVpnService.ACTION_START
             putExtra(WattVpnService.EXTRA_APP_REQUEST, true)
         }
-        ContextCompat.startForegroundService(context, intent)
+        try {
+            ContextCompat.startForegroundService(context, intent)
+        } catch (e: IllegalStateException) {
+            Log.w("MainActivity", "VPN service start rejected", e)
+            Toast.makeText(context, "无法启动加速，请返回应用后重试", Toast.LENGTH_SHORT).show()
+        } catch (e: SecurityException) {
+            Log.w("MainActivity", "VPN service start denied", e)
+            Toast.makeText(context, "系统未允许启动 VPN，请检查系统 VPN 设置", Toast.LENGTH_SHORT).show()
+        }
     }
 
     fun beginVpnStart() {
@@ -381,7 +379,6 @@ fun WattKitCupertinoApp(
     }
 
     SideEffect {
-        CupertinoColors.isDark = isDark
         (context as? Activity)?.window?.let { window ->
             val controller = WindowCompat.getInsetsController(window, window.decorView)
             controller.isAppearanceLightStatusBars = !isDark
@@ -389,35 +386,7 @@ fun WattKitCupertinoApp(
         }
     }
 
-    val colorScheme = if (isDark) {
-        darkColorScheme(
-            primary = CupertinoColors.brandPrimary,
-            onPrimary = CupertinoColors.onBrandPrimary,
-            secondary = CupertinoColors.brandSecondary,
-            onSecondary = CupertinoColors.onBrandSecondary,
-            background = CupertinoColors.systemGroupedBackground,
-            surface = CupertinoColors.secondarySystemGroupedBackground,
-            onSurface = CupertinoColors.label,
-            surfaceVariant = CupertinoColors.tertiarySystemGroupedBackground,
-            onSurfaceVariant = CupertinoColors.secondaryLabel,
-            error = CupertinoColors.systemRed
-        )
-    } else {
-        lightColorScheme(
-            primary = CupertinoColors.brandPrimary,
-            onPrimary = CupertinoColors.onBrandPrimary,
-            secondary = CupertinoColors.brandSecondary,
-            onSecondary = CupertinoColors.onBrandSecondary,
-            background = CupertinoColors.systemGroupedBackground,
-            surface = CupertinoColors.secondarySystemGroupedBackground,
-            onSurface = CupertinoColors.label,
-            surfaceVariant = CupertinoColors.tertiarySystemGroupedBackground,
-            onSurfaceVariant = CupertinoColors.secondaryLabel,
-            error = CupertinoColors.systemRed
-        )
-    }
-
-    MaterialTheme(colorScheme = colorScheme) {
+    CupertinoColors.Theme(isDark) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -449,46 +418,16 @@ fun WattKitCupertinoApp(
                 null -> Unit
             }
 
-            // Content and dock are capped at a readable width so tablets and landscape
-            // do not stretch cards across the whole display.
-            Box(
-                modifier = Modifier
-                    .widthIn(max = 640.dp)
-                    .fillMaxHeight()
-                    .align(Alignment.TopCenter)
-            ) {
-                AnimatedContent(
-                    targetState = selectedTab,
-                    transitionSpec = {
-                        if (targetState > initialState) {
-                            (slideInHorizontally(
-                                animationSpec = spring(stiffness = 550f, dampingRatio = 0.85f)
-                            ) { width -> width / 4 } + fadeIn(animationSpec = tween(160)))
-                                .togetherWith(
-                                    slideOutHorizontally(
-                                        animationSpec = spring(stiffness = 550f, dampingRatio = 0.85f)
-                                    ) { width -> -width / 4 } + fadeOut(animationSpec = tween(160))
-                                )
-                        } else {
-                            (slideInHorizontally(
-                                animationSpec = spring(stiffness = 550f, dampingRatio = 0.85f)
-                            ) { width -> -width / 4 } + fadeIn(animationSpec = tween(160)))
-                                .togetherWith(
-                                    slideOutHorizontally(
-                                        animationSpec = spring(stiffness = 550f, dampingRatio = 0.85f)
-                                    ) { width -> width / 4 } + fadeOut(animationSpec = tween(160))
-                                )
-                        }
-                    },
-                    label = "ios_tab_transition",
-                    modifier = Modifier.fillMaxSize()
-                ) { tabIndex ->
-                    tabStateHolder.SaveableStateProvider(key = tabIndex) {
-                        when (tabIndex) {
+            Column(Modifier.fillMaxSize().navigationBarsPadding()) {
+                Box(
+                    Modifier.weight(1f).widthIn(max = 640.dp).fillMaxWidth().align(Alignment.CenterHorizontally)
+                ) {
+                    tabStateHolder.SaveableStateProvider(key = selectedTab) {
+                        when (selectedTab) {
                             0 -> HomeScreen(
                                 isVpnRunning = isVpnRunning,
                                 onToggleVpn = { toggleVpn() },
-                                onNavigateToTab = { tab -> selectedTab = tab },
+                                onNavigateToTab = { selectedTab = it },
                                 onOpenPreferences = { overlay = MainOverlay.PREFERENCES }
                             )
                             1 -> AccelerationScreen(
@@ -497,193 +436,97 @@ fun WattKitCupertinoApp(
                                 onRestartVpn = { restartVpn() }
                             )
                             2 -> AuthenticatorScreen()
-                            3 -> SettingsScreen(
-                                onOpenPreferences = { overlay = MainOverlay.PREFERENCES }
-                            )
+                            3 -> SettingsScreen(onOpenPreferences = { overlay = MainOverlay.PREFERENCES })
                         }
                     }
                 }
-            }
-
-            // Floating Liquid Glass Dock
-            Box(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .navigationBarsPadding()
-                    .padding(horizontal = 24.dp, vertical = 12.dp)
-                    .widthIn(max = 640.dp)
-                    .fillMaxWidth()
-                    .height(64.dp)
-                    .shadow(
-                        elevation = 10.dp,
-                        shape = RoundedCornerShape(32.dp),
-                        spotColor = Color(0x33000000)
-                    )
-                    .liquidGlass(
-                        shape = RoundedCornerShape(32.dp),
-                        backgroundColor = CupertinoColors.liquidGlassBar,
-                        showSpecularBorder = true
-                    )
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxSize(),
-                    horizontalArrangement = Arrangement.SpaceAround,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    CupertinoDockTabItem(
-                        title = "概览",
-                        selected = selectedTab == 0,
-                        selectedIcon = Icons.Filled.Home,
-                        unselectedIcon = Icons.Outlined.Home,
-                        onClick = { selectedTab = 0 }
-                    )
-                    CupertinoDockTabItem(
-                        title = "加速",
-                        selected = selectedTab == 1,
-                        selectedIcon = Icons.Filled.Bolt,
-                        unselectedIcon = Icons.Outlined.Bolt,
-                        onClick = { selectedTab = 1 },
-                        showLiveIndicator = isVpnRunning
-                    )
-                    CupertinoDockTabItem(
-                        title = "令牌",
-                        selected = selectedTab == 2,
-                        selectedIcon = Icons.Filled.Shield,
-                        unselectedIcon = Icons.Outlined.Shield,
-                        onClick = { selectedTab = 2 }
-                    )
-                    CupertinoDockTabItem(
-                        title = "工具",
-                        selected = selectedTab == 3,
-                        selectedIcon = Icons.Filled.Widgets,
-                        unselectedIcon = Icons.Outlined.Widgets,
-                        onClick = { selectedTab = 3 }
-                    )
-                }
+                HorizontalDivider(color = CupertinoColors.separator)
+                PrimaryNavigation(
+                    selectedTab = selectedTab,
+                    onSelect = { selectedTab = it },
+                    modifier = Modifier.widthIn(max = 640.dp).align(Alignment.CenterHorizontally)
+                )
             }
         }
-    }
 
-    if (showVpnConsentSheet) {
-        LaneBottomSheet(
-            onDismiss = { showVpnConsentSheet = false },
-            title = "开启前，先说明一件事"
-        ) {
-            Text(
-                text = "Android 要求每个本地 VPN 都经过一次系统授权。LenuLane 用它在本机和应用之间转发流量，只接管你选中的网站，其余流量照常直连。",
-                fontSize = 14.sp,
-                lineHeight = 21.sp,
-                color = CupertinoColors.secondaryLabel
-            )
-            Spacer(modifier = Modifier.height(CupertinoTokens.Spacing.medium))
-            LaneSheetAction(
-                title = "数据不出本机",
-                subtitle = "分流、DNS 和分片都在手机上完成，不上传浏览记录",
-                icon = Icons.Default.Lock
-            )
-            LaneSheetAction(
-                title = "随时可以关闭",
-                subtitle = "通知栏或快捷磁贴一键停止，立即恢复原始网络",
-                icon = Icons.Default.PowerSettingsNew
-            )
-            Spacer(modifier = Modifier.height(CupertinoTokens.Spacing.medium))
-            Button(
-                onClick = {
-                    showVpnConsentSheet = false
-                    AppAppearance.setVpnConsentExplained(context, true)
-                    beginVpnStart()
-                },
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(14.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = CupertinoColors.brandPrimary,
-                    contentColor = CupertinoColors.onBrandPrimary
+        if (showVpnConsentSheet) {
+            LaneBottomSheet(
+                onDismiss = { showVpnConsentSheet = false },
+                title = "开启前，先说明一件事"
+            ) {
+                Text(
+                    text = "Android 需要你授权本地 VPN。LenuLane 按当前路由模式转发流量，并对匹配规则的网站应用加速策略。",
+                    fontSize = 14.sp,
+                    lineHeight = 21.sp,
+                    color = CupertinoColors.secondaryLabel
                 )
-            ) {
-                Text("继续，去授权", fontWeight = FontWeight.SemiBold)
-            }
-            TextButton(
-                onClick = { showVpnConsentSheet = false },
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text("暂不开启", color = CupertinoColors.secondaryLabel)
+                Spacer(modifier = Modifier.height(CupertinoTokens.Spacing.medium))
+                LaneSheetAction(
+                    title = "在设备上处理分流",
+                    subtitle = "需要解析的域名会发送给 DNS 服务。LenuLane 不上传浏览记录。",
+                    icon = Icons.Default.Lock
+                )
+                LaneSheetAction(
+                    title = "随时可以关闭",
+                    subtitle = "通知栏或快捷磁贴一键停止，立即恢复原始网络",
+                    icon = Icons.Default.PowerSettingsNew
+                )
+                Spacer(modifier = Modifier.height(CupertinoTokens.Spacing.medium))
+                Button(
+                    onClick = {
+                        showVpnConsentSheet = false
+                        AppAppearance.setVpnConsentExplained(context, true)
+                        beginVpnStart()
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = CupertinoColors.brandPrimary,
+                        contentColor = CupertinoColors.onBrandPrimary
+                    )
+                ) {
+                    Text("继续，去授权", fontWeight = FontWeight.SemiBold)
+                }
+                TextButton(
+                    onClick = { showVpnConsentSheet = false },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("暂不开启", color = CupertinoColors.secondaryLabel)
+                }
             }
         }
     }
 }
 
 @Composable
-private fun CupertinoDockTabItem(
-    title: String,
-    selected: Boolean,
-    selectedIcon: ImageVector,
-    unselectedIcon: ImageVector,
-    onClick: () -> Unit,
-    showLiveIndicator: Boolean = false
-) {
-    val interactionSource = remember { MutableInteractionSource() }
-    val isPressed by interactionSource.collectIsPressedAsState()
-    val scale by animateFloatAsState(
-        targetValue = if (isPressed) 0.88f else 1.0f,
-        animationSpec = spring(dampingRatio = 0.7f, stiffness = 500f),
-        label = "tab_scale"
+private fun PrimaryNavigation(selectedTab: Int, onSelect: (Int) -> Unit, modifier: Modifier = Modifier) {
+    val tabs = listOf(
+        Triple("概览", Icons.Filled.Home, Icons.Outlined.Home),
+        Triple("加速", Icons.Filled.Bolt, Icons.Outlined.Bolt),
+        Triple("令牌", Icons.Filled.Shield, Icons.Outlined.Shield),
+        Triple("工具", Icons.Filled.Widgets, Icons.Outlined.Widgets)
     )
-    val reduceMotion by AppAppearance.reduceMotion.collectAsStateWithLifecycle()
-
-    val activeColor = CupertinoColors.brandPrimary
-    val inactiveColor = CupertinoColors.systemGray
-
-    Column(
-        modifier = Modifier
-            .scale(scale)
-            .clip(RoundedCornerShape(16.dp))
-            .clickable(
-                interactionSource = interactionSource,
-                indication = null,
-                onClick = onClick
-            )
-            .padding(horizontal = 14.dp, vertical = 6.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center
+    NavigationBar(
+        modifier = modifier,
+        containerColor = CupertinoColors.systemGroupedBackground,
+        tonalElevation = 0.dp,
+        windowInsets = WindowInsets(0, 0, 0, 0)
     ) {
-        Box {
-            Icon(
-                imageVector = if (selected) selectedIcon else unselectedIcon,
-                contentDescription = title,
-                tint = if (selected) activeColor else inactiveColor,
-                modifier = Modifier.size(24.dp)
-            )
-            if (showLiveIndicator) {
-                val dotAlpha = if (reduceMotion) {
-                    1f
-                } else {
-                    val transition = rememberInfiniteTransition(label = "dock_live")
-                    transition.animateFloat(
-                        initialValue = 0.3f,
-                        targetValue = 1f,
-                        animationSpec = infiniteRepeatable(
-                            animation = tween(durationMillis = 900),
-                            repeatMode = RepeatMode.Reverse
-                        ),
-                        label = "dock_live_alpha"
-                    ).value
-                }
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .offset(x = 3.dp, y = (-2).dp)
-                        .size(8.dp)
-                        .border(1.5.dp, CupertinoColors.liquidGlassBar, CircleShape)
-                        .background(CupertinoColors.activeMint.copy(alpha = dotAlpha), CircleShape)
+        tabs.forEachIndexed { index, (title, selectedIcon, icon) ->
+            val selected = selectedTab == index
+            NavigationBarItem(
+                selected = selected,
+                onClick = { onSelect(index) },
+                icon = { Icon(if (selected) selectedIcon else icon, contentDescription = null) },
+                label = { Text(title) },
+                colors = NavigationBarItemDefaults.colors(
+                    selectedIconColor = CupertinoColors.brandPrimary,
+                    selectedTextColor = CupertinoColors.brandPrimary,
+                    unselectedIconColor = CupertinoColors.secondaryLabel,
+                    unselectedTextColor = CupertinoColors.secondaryLabel,
+                    indicatorColor = androidx.compose.ui.graphics.Color.Transparent
                 )
-            }
+            )
         }
-        Spacer(modifier = Modifier.height(3.dp))
-        Text(
-            text = title,
-            fontSize = 11.sp,
-            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
-            color = if (selected) activeColor else inactiveColor
-        )
     }
 }

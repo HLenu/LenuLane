@@ -18,6 +18,7 @@ import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.os.PowerManager
 import android.os.Process
+import android.os.SystemClock
 import android.util.Log
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -60,6 +61,7 @@ class WattVpnService : VpnService() {
     @Volatile private var failureReason = ""
     private var lastNotificationUpdateMs = 0L
     private var lastNotificationSignature = ""
+    private var activeRoutingMode: RoutingMode? = null
 
     companion object {
         const val ACTION_START = "net.steampp.wattkit.vpn.START"
@@ -92,6 +94,9 @@ class WattVpnService : VpnService() {
         private val _isSystemManaged = MutableStateFlow(false)
         val isSystemManaged = _isSystemManaged.asStateFlow()
 
+        private val _blocksNonVpnTraffic = MutableStateFlow(false)
+        val blocksNonVpnTraffic = _blocksNonVpnTraffic.asStateFlow()
+
         fun isTransitioningStatus(status: String): Boolean =
             status == STATUS_STARTING || status == STATUS_ESTABLISHING || status == STATUS_STOPPING
 
@@ -113,48 +118,50 @@ class WattVpnService : VpnService() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val appRequested = intent?.getBooleanExtra(EXTRA_APP_REQUEST, false) == true
-        return when (intent?.action) {
-            ACTION_START -> {
-                startedBySystem = !appRequested
-                startVpn()
-                if (_isRunning.value && _isSystemManaged.value) START_STICKY else START_NOT_STICKY
-            }
-            ACTION_STOP -> {
-                startedBySystem = false
-                stopVpn(stopService = true)
-                START_NOT_STICKY
-            }
-            ACTION_RESTART -> {
-                if (appRequested) {
-                    startedBySystem = false
+        synchronized(lifecycleLock) {
+            when (intent?.action) {
+                ACTION_STOP, ACTION_RESTART -> {
+                    if (!_isRunning.value) {
+                        stopSelfResult(startId)
+                    } else if (refreshSystemOwnership()) {
+                        // A notification or tile action queued before Always-on took ownership.
+                        updateNotification(force = true)
+                    } else if (intent.action == ACTION_STOP) {
+                        stopVpn(stopService = true)
+                    } else {
+                        stopVpn(stopService = false)
+                        startVpn()
+                    }
                 }
-                if (_isRunning.value) stopVpn(stopService = false)
-                startVpn()
-                if (_isRunning.value && _isSystemManaged.value) START_STICKY else START_NOT_STICKY
-            }
-            else -> {
-                // Android starts an unmarked VpnService instance for Always-on VPN.
-                // App-originated starts carry EXTRA_APP_REQUEST so they can be distinguished.
-                startedBySystem = !appRequested
-                if (startedBySystem) {
+                null, SERVICE_INTERFACE, ACTION_START -> {
+                    if (!appRequested) startedBySystem = true
                     startVpn()
-                    if (_isRunning.value) START_STICKY else START_NOT_STICKY
-                } else {
-                    Log.w(tag, "Ignoring unrecognized app-originated service action: ${intent?.action}")
-                    START_NOT_STICKY
+                    if (_isRunning.value) {
+                        refreshSystemOwnership()
+                        updateNotification(force = true)
+                    }
                 }
+                else -> if (!_isRunning.value) stopSelfResult(startId)
             }
+            return if (_isRunning.value && _isSystemManaged.value) START_STICKY else START_NOT_STICKY
         }
+    }
+
+    private fun refreshSystemOwnership(): Boolean {
+        val managed = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) isAlwaysOn() else startedBySystem
+        _isSystemManaged.value = managed
+        _blocksNonVpnTraffic.value = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && managed && isLockdownEnabled()
+        return managed
     }
 
     private fun startVpn() {
         synchronized(lifecycleLock) {
             if (_isRunning.value) return
             val mode = RuleManager.routingMode.value
+            activeRoutingMode = mode
             failureReason = ""
             _lastFailureReason.value = ""
-            _isSystemManaged.value = startedBySystem ||
-                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && isAlwaysOn())
+            refreshSystemOwnership()
             _serviceStatus.value = STATUS_STARTING
             Log.i(tag, "Starting WattKit VPN Service (mode=$mode, systemManaged=${_isSystemManaged.value})...")
 
@@ -168,7 +175,7 @@ class WattVpnService : VpnService() {
                         startForeground(NOTIFICATION_ID, notification)
                     }
                     foregroundStarted = true
-                    lastNotificationUpdateMs = System.currentTimeMillis()
+                    lastNotificationUpdateMs = SystemClock.elapsedRealtime()
                     lastNotificationSignature = ""
                 }
 
@@ -198,6 +205,9 @@ class WattVpnService : VpnService() {
                 }
 
                 // 4. Start in-process pure-Kotlin TUN packet engine
+                TrafficTelemetry.reset()
+                TrafficTelemetry.clearSpeedHistory()
+                TrafficTelemetry.attachUsageStore(DailyUsageStore(PrefsUsagePersistence(this)))
                 tunEngine = TunPacketEngine(
                     vpnInterface = vpnInterface!!,
                     smartDnsEngine = dnsEngine,
@@ -214,8 +224,6 @@ class WattVpnService : VpnService() {
                 _startTime.value = System.currentTimeMillis()
                 _isRunning.value = true
                 _serviceStatus.value = STATUS_RUNNING
-                TrafficTelemetry.clearSpeedHistory()
-                TrafficTelemetry.attachUsageStore(DailyUsageStore(PrefsUsagePersistence(this)))
                 startTrafficMonitor()
                 updateNotification(force = true)
                 Log.i(tag, "WattKit VPN started cleanly with in-process TunPacketEngine ($mode)")
@@ -225,7 +233,7 @@ class WattVpnService : VpnService() {
                 val reason = e.message?.take(120).orEmpty().ifBlank { e.javaClass.simpleName }
                 failureReason = reason
                 _lastFailureReason.value = reason
-                _isSystemManaged.value = false
+                clearSystemOwnership()
                 _serviceStatus.value = STATUS_FAILED
                 synchronized(notificationLock) {
                     if (foregroundStarted) {
@@ -247,6 +255,8 @@ class WattVpnService : VpnService() {
             .addAddress("10.0.0.2", 24)
             .addDnsServer("10.0.0.1")
             .setMtu(1500)
+
+        currentUnderlyingNetwork?.let { builder.setUnderlyingNetworks(arrayOf(it)) }
 
         when (mode) {
             RoutingMode.SMART_SPLIT -> {
@@ -274,12 +284,10 @@ class WattVpnService : VpnService() {
                     try {
                         builder.addAllowedApplication(pkg)
                         addedCount++
-                    } catch (_: Exception) {}
+                    } catch (_: android.content.pm.PackageManager.NameNotFoundException) {}
                 }
-                if (addedCount == 0) {
-                    try {
-                        builder.addDisallowedApplication(packageName)
-                    } catch (_: Exception) {}
+                check(addedCount != 0) {
+                    "应用白名单中没有已安装的应用，请重新选择"
                 }
             }
             AppSplitMode.BYPASS_SELECTED -> {
@@ -307,8 +315,6 @@ class WattVpnService : VpnService() {
         @Suppress("DEPRECATION")
         val networks = cm.allNetworks
         var preferred: Network? = null
-        val collectedDns = mutableListOf<String>()
-
         for (net in networks) {
             val caps = cm.getNetworkCapabilities(net) ?: continue
             if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
@@ -317,20 +323,15 @@ class WattVpnService : VpnService() {
             if (preferred == null || caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
                 preferred = net
             }
-            cm.getLinkProperties(net)?.let { lp ->
-                collectedDns.addAll(extractIpv4Dns(lp))
-            }
         }
 
-        if (collectedDns.isNotEmpty()) {
-            dnsEngine.updateUpstreamServers(collectedDns)
-        }
         currentUnderlyingNetwork = preferred
         if (preferred != null) {
-            setUnderlyingNetworks(arrayOf(preferred))
+            val dns = cm.getLinkProperties(preferred)?.let(::extractIpv4Dns).orEmpty()
+            dnsEngine.updateUpstreamServers(dns)
             _networkStatus.value = formatNetworkLabel(physicalNetworks[preferred])
         } else {
-            _networkStatus.value = "物理网络就绪"
+            _networkStatus.value = "等待物理网络恢复"
         }
     }
 
@@ -346,41 +347,36 @@ class WattVpnService : VpnService() {
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
                 val caps = cm.getNetworkCapabilities(network) ?: return
-                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return
-                physicalNetworks[network] = caps
-                applyPhysicalNetworkChange(cm, dnsEngine)
+                onCapabilitiesChanged(network, caps)
             }
 
             override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
                 if (networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return
-                physicalNetworks[network] = networkCapabilities
-                applyPhysicalNetworkChange(cm, dnsEngine)
+                synchronized(networkStateLock) {
+                    if (networkCallback !== this) return
+                    physicalNetworks[network] = networkCapabilities
+                    applyPhysicalNetworkChange(cm, dnsEngine)
+                }
             }
 
             override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
-                val caps = cm.getNetworkCapabilities(network) ?: return
-                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return
-                val active = currentUnderlyingNetwork
-                if (active == null || active == network) {
-                    dnsEngine.updateUpstreamServers(extractIpv4Dns(linkProperties))
+                synchronized(networkStateLock) {
+                    if (networkCallback === this && currentUnderlyingNetwork == network) {
+                        dnsEngine.updateUpstreamServers(extractIpv4Dns(linkProperties))
+                    }
                 }
             }
 
             override fun onLost(network: Network) {
                 synchronized(networkStateLock) {
+                    if (networkCallback !== this) return
                     physicalNetworks.remove(network)
-                    if (physicalNetworks.isEmpty()) {
-                        currentUnderlyingNetwork = null
-                        _networkStatus.value = "等待物理网络恢复..."
-                        setUnderlyingNetworks(null)
-                        return
-                    }
+                    applyPhysicalNetworkChange(cm, dnsEngine)
                 }
-                applyPhysicalNetworkChange(cm, dnsEngine)
             }
         }
 
-        networkCallback = cb
+        synchronized(networkStateLock) { networkCallback = cb }
         try {
             cm.registerNetworkCallback(request, cb)
         } catch (e: Exception) {
@@ -389,39 +385,33 @@ class WattVpnService : VpnService() {
     }
 
     private fun applyPhysicalNetworkChange(cm: ConnectivityManager, dnsEngine: SmartDnsEngine) {
-        synchronized(networkStateLock) {
-            val activeEntry = physicalNetworks.entries.firstOrNull {
-                it.value.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-            } ?: physicalNetworks.entries.firstOrNull()
-
-            if (activeEntry != null) {
-                val net = activeEntry.key
-                val networkChanged = net != currentUnderlyingNetwork
-                if (networkChanged) {
-                    currentUnderlyingNetwork = net
-                    setUnderlyingNetworks(arrayOf(net))
-                    DoHResolver.clearCache()
-                    dnsEngine.clearCache()
-                    // Learned split modes and failure streaks belong to the previous network.
-                    RuleHealth.onNetworkChanged()
-                }
-                cm.getLinkProperties(net)?.let { lp ->
-                    dnsEngine.updateUpstreamServers(extractIpv4Dns(lp))
-                }
-                _networkStatus.value = formatNetworkLabel(activeEntry.value)
-            }
+        val selected = physicalNetworks.entries.firstOrNull {
+            it.value.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        } ?: physicalNetworks.entries.firstOrNull()
+        val network = selected?.key
+        val changed = network != currentUnderlyingNetwork
+        val dns = network?.let(cm::getLinkProperties)?.let(::extractIpv4Dns).orEmpty()
+        dnsEngine.updateUpstreamServers(dns, networkChanged = changed)
+        if (changed) {
+            currentUnderlyingNetwork = network
+            setUnderlyingNetworks(network?.let { arrayOf(it) })
+            RuleHealth.onNetworkChanged()
         }
+        _networkStatus.value = selected?.let { formatNetworkLabel(it.value) } ?: "等待物理网络恢复"
     }
 
     private fun unregisterNetworkCallbackLocked() {
-        val cb = networkCallback ?: return
-        networkCallback = null
+        val cb = synchronized(networkStateLock) {
+            val registered = networkCallback ?: return
+            networkCallback = null
+            physicalNetworks.clear()
+            currentUnderlyingNetwork = null
+            registered
+        }
         try {
             val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
             cm.unregisterNetworkCallback(cb)
         } catch (_: Exception) {}
-        physicalNetworks.clear()
-        currentUnderlyingNetwork = null
     }
 
     private fun extractIpv4Dns(lp: LinkProperties): List<String> =
@@ -452,6 +442,7 @@ class WattVpnService : VpnService() {
             }
 
             _isRunning.value = false
+            activeRoutingMode = null
             trafficJob?.cancel()
             trafficJob = null
             TrafficTelemetry.flushDailyUsage()
@@ -473,6 +464,7 @@ class WattVpnService : VpnService() {
 
             fakeIpPool?.clear()
             fakeIpPool = null
+            smartDnsEngine?.clearCache()
             smartDnsEngine = null
 
             try { vpnInterface?.close() } catch (_: Exception) {}
@@ -483,7 +475,7 @@ class WattVpnService : VpnService() {
                 failureReason = ""
                 _lastFailureReason.value = ""
             }
-            if (stopService) {
+            if (stopService || preserveFailureState) {
                 synchronized(notificationLock) {
                     if (foregroundStarted) {
                         foregroundStarted = false
@@ -491,19 +483,15 @@ class WattVpnService : VpnService() {
                         stopForeground(STOP_FOREGROUND_REMOVE)
                     }
                 }
-                _isSystemManaged.value = false
-                stopSelf()
-            } else if (preserveFailureState) {
-                synchronized(notificationLock) {
-                    if (foregroundStarted) {
-                        foregroundStarted = false
-                        lastNotificationSignature = ""
-                        stopForeground(STOP_FOREGROUND_REMOVE)
-                    }
-                }
-                _isSystemManaged.value = false
+                clearSystemOwnership()
+                if (stopService) stopSelf()
             }
         }
+    }
+
+    private fun clearSystemOwnership() {
+        _isSystemManaged.value = false
+        _blocksNonVpnTraffic.value = false
     }
 
     override fun onDestroy() {
@@ -551,7 +539,12 @@ class WattVpnService : VpnService() {
                 TrafficTelemetry.recordSpeedSample(deltaRx, deltaTx)
                 TrafficTelemetry.flushDailyUsage()
                 _dnsCacheHits.value = smartDnsEngine?.cacheHits?.get() ?: 0L
-                updateNotification(force = false)
+                withContext(Dispatchers.Main.immediate) {
+                    if (_isRunning.value) {
+                        val wasManaged = _isSystemManaged.value
+                        updateNotification(force = refreshSystemOwnership() != wasManaged)
+                    }
+                }
 
                 prevUidRx = currUidRx
                 prevUidTx = currUidTx
@@ -596,7 +589,7 @@ class WattVpnService : VpnService() {
 
     private fun createNotification(): Notification {
         val status = _serviceStatus.value
-        val mode = RuleManager.routingMode.value
+        val mode = activeRoutingMode ?: RuleManager.routingMode.value
         val openIntent = PendingIntent.getActivity(
             this,
             0,
@@ -652,10 +645,10 @@ class WattVpnService : VpnService() {
         synchronized(notificationLock) {
             if (!foregroundStarted) return
             val status = _serviceStatus.value
-            val mode = RuleManager.routingMode.value
+            val mode = activeRoutingMode ?: RuleManager.routingMode.value
             val content = notificationContentFor(status, mode)
             val signature = "$status|${_isSystemManaged.value}|$content"
-            val now = System.currentTimeMillis()
+            val now = SystemClock.elapsedRealtime()
             if (!force && status == STATUS_RUNNING) {
                 if (signature == lastNotificationSignature) return
                 if (now - lastNotificationUpdateMs < RUNNING_NOTIFICATION_MIN_INTERVAL_MS) return

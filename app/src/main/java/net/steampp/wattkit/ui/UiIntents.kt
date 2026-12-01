@@ -25,8 +25,8 @@ object UiIntents {
     fun requestDiagnosis(prefill: String? = null) { _pendingDiagnosisPrefill.value = prefill.orEmpty() }
     fun consumeDiagnosis() { _pendingDiagnosisPrefill.value = null }
 
-    private val _pendingOpenSubscription = MutableStateFlow(false)
-    val pendingOpenSubscription = _pendingOpenSubscription.asStateFlow()
-    fun requestOpenSubscription() { _pendingOpenSubscription.value = true }
-    fun consumeOpenSubscription() { _pendingOpenSubscription.value = false }
+    private val _pendingSubscriptionUrl = MutableStateFlow<String?>(null)
+    val pendingSubscriptionUrl = _pendingSubscriptionUrl.asStateFlow()
+    fun requestSubscriptionReview(url: String) { _pendingSubscriptionUrl.value = url }
+    fun consumeSubscriptionReview(url: String) { _pendingSubscriptionUrl.compareAndSet(url, null) }
 }

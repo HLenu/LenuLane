@@ -200,6 +200,24 @@ class DnsAndFakeIpTest {
         }
     }
 
+    @Test fun ignoresUnrelatedOrIncompleteDnsEvidence() {
+        val query = DnsPacketCodec.buildQuery("first.example.org", transactionId = 123)
+        val question = DnsPacketCodec.parseQuestion(query)!!
+        val otherQuery = DnsPacketCodec.buildQuery("other.example.org", transactionId = 123)
+        val otherQuestion = DnsPacketCodec.parseQuestion(otherQuery)!!
+        val ip = DnsPacketCodec.ipStringToInt("0.0.0.0")!!
+        val unrelated = DnsPacketCodec.buildAResponse(otherQuery, otherQuery.size, otherQuestion, ip)
+        check(!DnsPacketCodec.matchesResponse(question, unrelated))
+
+        val response = DnsPacketCodec.buildAResponse(query, query.size, question, ip)
+        check(DnsPacketCodec.matchesResponse(question, response))
+        check(DnsPacketCodec.extractARecords(response, answerHost = question.qName).size == 1)
+        check(DnsPacketCodec.extractARecords(response, answerHost = otherQuestion.qName).isEmpty())
+        check(DnsPacketCodec.extractARecords(response.copyOf(response.size - 1), answerHost = question.qName).isEmpty())
+        response[2] = (response[2].toInt() or 0x02).toByte()
+        check(DnsPacketCodec.extractARecords(response, answerHost = question.qName).isEmpty())
+    }
+
     @Test fun dohFilterRejectsPoisonAndBogonButAllowsOfficialCdnIps() {
         val rejected = listOf(
             "0.0.0.0", "127.0.0.1", "10.0.2.15", "192.168.1.1", "172.16.0.1",

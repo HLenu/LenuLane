@@ -14,10 +14,7 @@ data class DnsPollutionAlert(
     val host: String,
     val kind: DnsAnomalyKind,
     val observedIps: List<String>,
-    val cachedCleanIps: List<String>,
     val occurrences: Int,
-    val firstSeenAtMs: Long,
-    val lastSeenAtMs: Long,
     val reason: String
 )
 
@@ -42,106 +39,82 @@ object DnsPollutionRadar {
     private const val SINKHOLE_THRESHOLD = 2
     private const val MISMATCH_THRESHOLD = 3
 
-    private data class MutableObservation(
-        val host: String,
-        var sinkholeCount: Int = 0,
-        var mismatchCount: Int = 0,
-        var firstSeenAtMs: Long = 0L,
-        var lastSeenAtMs: Long = 0L,
-        var lastSampleAtMs: Long = 0L,
-        var observedIps: List<String> = emptyList(),
-        var cachedCleanIps: List<String> = emptyList()
-    )
+    private data class Observation(val kind: DnsAnomalyKind, val count: Int, val lastSeen: Long)
 
     private val lock = Any()
-    private val observations = LinkedHashMap<String, MutableObservation>(32, 0.75f, true)
-    private val dismissedUntil = HashMap<String, Long>()
+    private val startedAtNanos = System.nanoTime()
+    private fun elapsedMillis() = (System.nanoTime() - startedAtNanos) / 1_000_000L
+    private val observations = LinkedHashMap<String, Observation>()
+    private val dismissedUntil = LinkedHashMap<String, Long>()
 
     private val _alerts = MutableStateFlow<List<DnsPollutionAlert>>(emptyList())
     val alerts = _alerts.asStateFlow()
 
     fun observeResponse(hostname: String, upstreamIps: List<String>) {
+        val cachedIps = DoHResolver.peekCachedCandidates(hostname).map { it.ip }
+        observeSample(hostname, upstreamIps, cachedIps, elapsedMillis())
+    }
+
+    internal fun observeSample(hostname: String, upstreamIps: List<String>, cachedIps: List<String>, now: Long) {
         val host = hostname.lowercase().trim().trimEnd('.')
         if (!isMonitorableDnsHost(host) || isCoveredByConfiguredRule(host)) return
-
-        val observedIps = upstreamIps.distinct().take(8)
-        if (observedIps.isEmpty()) return
-
-        // Read-only cache lookup. Never trigger a new DoH request from passive monitoring.
-        val cachedCleanIps = DoHResolver.peekCachedCandidates(host).map { it.ip }.distinct()
-        val assessment = assessDnsAnomaly(
-            observedIps = observedIps,
-            cachedCleanIps = cachedCleanIps,
-            isPoisonedOrBogon = DoHResolver::isPoisonedOrBogon
-        ) ?: return
-
-        val now = System.currentTimeMillis()
+        val assessment = assessDnsAnomaly(upstreamIps, cachedIps)
         synchronized(lock) {
             pruneLocked(now)
             if ((dismissedUntil[host] ?: 0L) > now) return
+            if (assessment == null) {
+                observations.remove(host)
+                _alerts.value = _alerts.value.filterNot { it.host == host }
+                return
+            }
 
-            var observation = observations[host]
-            if (observation == null || now - observation.lastSeenAtMs > OBSERVATION_RETENTION_MS) {
-                if (observations.size >= MAX_TRACKED_HOSTS) {
-                    observations.entries.minByOrNull { it.value.lastSeenAtMs }?.key?.let(observations::remove)
+            val previous = observations[host]
+            if (previous?.kind == assessment.kind && now - previous.lastSeen < SAMPLE_COOLDOWN_MS) return
+            val count = if (previous?.kind == assessment.kind) previous.count + 1 else 1
+            if (previous == null && observations.size >= MAX_TRACKED_HOSTS) {
+                val oldest = observations.minByOrNull { it.value.lastSeen }?.key
+                observations.remove(oldest)
+                _alerts.value = _alerts.value.filterNot { it.host == oldest }
+            }
+            observations[host] = Observation(assessment.kind, count, now)
+            val sinkhole = assessment.kind == DnsAnomalyKind.KNOWN_SINKHOLE_OR_BOGON
+            val threshold = if (sinkhole) SINKHOLE_THRESHOLD else MISMATCH_THRESHOLD
+            val remaining = _alerts.value.filterNot { it.host == host }
+            _alerts.value = if (count >= threshold) {
+                val reason = if (sinkhole) {
+                    "当前网络多次返回不可路由地址，可以先运行诊断。"
+                } else {
+                    "当前网络的 DNS 响应多次与 DoH 缓存不同。CDN 调度也会造成差异。"
                 }
-                observation = MutableObservation(host = host, firstSeenAtMs = now)
-                observations[host] = observation
-            }
-
-            if (now - observation.lastSampleAtMs < SAMPLE_COOLDOWN_MS) return
-
-            when (assessment.kind) {
-                DnsAnomalyKind.KNOWN_SINKHOLE_OR_BOGON -> observation.sinkholeCount++
-                DnsAnomalyKind.CACHED_DOH_MISMATCH -> observation.mismatchCount++
-            }
-            observation.lastSampleAtMs = now
-            observation.lastSeenAtMs = now
-            observation.observedIps = observedIps
-            observation.cachedCleanIps = cachedCleanIps
-
-            val alertKind = when {
-                observation.sinkholeCount >= SINKHOLE_THRESHOLD -> DnsAnomalyKind.KNOWN_SINKHOLE_OR_BOGON
-                observation.mismatchCount >= MISMATCH_THRESHOLD -> DnsAnomalyKind.CACHED_DOH_MISMATCH
-                else -> null
-            } ?: return
-
-            val occurrences = when (alertKind) {
-                DnsAnomalyKind.KNOWN_SINKHOLE_OR_BOGON -> observation.sinkholeCount
-                DnsAnomalyKind.CACHED_DOH_MISMATCH -> observation.mismatchCount
-            }
-            val reason = when (alertKind) {
-                DnsAnomalyKind.KNOWN_SINKHOLE_OR_BOGON ->
-                    "多次收到不可路由、保留或已知异常 IPv4 地址，建议加入加速规则后再验证。"
-                DnsAnomalyKind.CACHED_DOH_MISMATCH ->
-                    "多次与近期 DoH 缓存结果无交集；CDN 和地理调度也会造成差异，建议先手动诊断。"
-            }
-            val alert = DnsPollutionAlert(
-                host = host,
-                kind = alertKind,
-                observedIps = observation.observedIps,
-                cachedCleanIps = observation.cachedCleanIps,
-                occurrences = occurrences,
-                firstSeenAtMs = observation.firstSeenAtMs,
-                lastSeenAtMs = observation.lastSeenAtMs,
-                reason = reason
-            )
-            _alerts.value = (_alerts.value.filterNot { it.host == host } + alert)
-                .sortedByDescending { it.lastSeenAtMs }
-                .take(MAX_VISIBLE_ALERTS)
+                (listOf(DnsPollutionAlert(host, assessment.kind, upstreamIps.distinct().take(8), count, reason)) + remaining)
+                    .take(MAX_VISIBLE_ALERTS)
+            } else remaining
         }
     }
 
     fun pruneExpired() {
         synchronized(lock) {
-            pruneLocked(System.currentTimeMillis())
+            pruneLocked(elapsedMillis())
+        }
+    }
+
+    fun onNetworkChanged() {
+        synchronized(lock) {
+            observations.clear()
+            _alerts.value = emptyList()
         }
     }
 
     fun dismiss(hostname: String) {
         val host = hostname.lowercase().trim().trimEnd('.')
         synchronized(lock) {
-            dismissedUntil[host] = System.currentTimeMillis() + DISMISS_DURATION_MS
+            val now = elapsedMillis()
+            pruneLocked(now)
+            if (observations.remove(host) == null) return
+            if (dismissedUntil.size >= MAX_TRACKED_HOSTS) {
+                dismissedUntil.remove(dismissedUntil.keys.first())
+            }
+            dismissedUntil[host] = now + DISMISS_DURATION_MS
             _alerts.value = _alerts.value.filterNot { it.host == host }
         }
     }
@@ -163,7 +136,7 @@ object DnsPollutionRadar {
 
     private fun pruneLocked(now: Long) {
         observations.entries.removeIf {
-            now - it.value.lastSeenAtMs > OBSERVATION_RETENTION_MS || isCoveredByConfiguredRule(it.key)
+            now - it.value.lastSeen > OBSERVATION_RETENTION_MS || isCoveredByConfiguredRule(it.key)
         }
         dismissedUntil.entries.removeIf { now >= it.value }
         val activeHosts = observations.keys
@@ -195,23 +168,38 @@ internal fun isMonitorableDnsHost(hostname: String): Boolean {
 
 internal fun assessDnsAnomaly(
     observedIps: List<String>,
-    cachedCleanIps: List<String>,
-    isPoisonedOrBogon: (String) -> Boolean
+    cachedCleanIps: List<String>
 ): DnsAnomalyAssessment? {
-    val observed = observedIps.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+    val observed = observedIps.mapNotNull(DnsPacketCodec::ipStringToInt).distinct()
     if (observed.isEmpty()) return null
+    if (observed.any(::isPrivateDnsAddress)) return null
 
-    val suspicious = observed.filter(isPoisonedOrBogon)
-    if (suspicious.isNotEmpty()) {
+    // Public IP ranges in the active resolver's filter can be legitimate DNS answers.
+    // Treat only entirely unroutable answers as sinkhole evidence.
+    if (observed.all(::isUnroutableDnsAddress)) {
         return DnsAnomalyAssessment(
             kind = DnsAnomalyKind.KNOWN_SINKHOLE_OR_BOGON,
-            suspiciousIps = suspicious
+            suspiciousIps = observed.map(DnsPacketCodec::ipIntToString)
         )
     }
 
-    val clean = cachedCleanIps.map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+    val clean = cachedCleanIps.mapNotNull(DnsPacketCodec::ipStringToInt).toSet()
     if (clean.isNotEmpty() && observed.none { it in clean }) {
         return DnsAnomalyAssessment(kind = DnsAnomalyKind.CACHED_DOH_MISMATCH)
     }
     return null
+}
+
+private fun isPrivateDnsAddress(ip: Int): Boolean {
+    val first = ip ushr 24
+    val second = (ip ushr 16) and 0xFF
+    return first == 10 || (first == 172 && second in 16..31) ||
+        (first == 192 && second == 168) || (first == 169 && second == 254) ||
+        (first == 100 && second in 64..127) || (first == 198 && second in 18..19)
+}
+
+private fun isUnroutableDnsAddress(ip: Int): Boolean {
+    val first = ip ushr 24
+    return first == 0 || first == 127 || first >= 224 ||
+        (ip ushr 8 == 0xC00002 || ip ushr 8 == 0xC63364 || ip ushr 8 == 0xCB0071) // RFC 5737
 }

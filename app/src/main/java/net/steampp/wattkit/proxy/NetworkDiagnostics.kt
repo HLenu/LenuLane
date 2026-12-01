@@ -81,6 +81,7 @@ data class UrlDiagnosticReport(
  * HostnameVerifier or TrustManager bypasses.
  */
 object NetworkDiagnostics {
+    private const val MAX_RESPONSE_BODY_BYTES = 1024L * 1024L
     private val _requestedDiagnosticHost = MutableStateFlow<String?>(null)
     val requestedDiagnosticHost = _requestedDiagnosticHost.asStateFlow()
 
@@ -295,7 +296,14 @@ object NetworkDiagnostics {
                 val tlsVersion = handshake?.tlsVersion?.javaName ?: "TLS"
                 val x509 = handshake?.peerCertificates?.firstOrNull() as? X509Certificate
                 val cn = extractCn(x509?.subjectX500Principal?.name)
-                val body = if (readBody) (resp.body?.string() ?: "") else ""
+                val body = if (readBody && resp.isSuccessful) {
+                    resp.body?.let {
+                        if (it.contentLength() > MAX_RESPONSE_BODY_BYTES || it.source().request(MAX_RESPONSE_BODY_BYTES + 1)) {
+                            throw IOException("响应文件超过 1 MiB")
+                        }
+                        it.string()
+                    }.orEmpty()
+                } else ""
                 return HttpCallOutcome(
                     resolvedIp = resolvedIp,
                     dnsSource = dnsSource,
