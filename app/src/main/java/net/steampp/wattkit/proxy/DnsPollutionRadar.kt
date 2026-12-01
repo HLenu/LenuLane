@@ -151,42 +151,46 @@ object DnsPollutionRadar {
         synchronized(lock) {
             observations.remove(host)
             dismissedUntil.remove(host)
-            _alerts.value = _alerts.value.filterNot { it.host == host }
+            observations.entries.removeIf { isCoveredByConfiguredRule(it.key) }
+            _alerts.value = _alerts.value.filterNot {
+                it.host == host || isCoveredByConfiguredRule(it.host)
+            }
         }
     }
 
     private fun isCoveredByConfiguredRule(host: String): Boolean =
-        RuleManager.snapshotRules().any { rule ->
-            rule.isEnabled && rule.domains.any { rawPattern ->
-                val pattern = rawPattern.lowercase().trim().trimEnd('.').removePrefix("*.")
-                pattern.isNotEmpty() && (host == pattern || host.endsWith(".$pattern"))
-            }
-        }
+        RuleManager.findMatchingRule(host) != null
 
     private fun pruneLocked(now: Long) {
-        observations.entries.removeIf { now - it.value.lastSeenAtMs > OBSERVATION_RETENTION_MS }
+        observations.entries.removeIf {
+            now - it.value.lastSeenAtMs > OBSERVATION_RETENTION_MS || isCoveredByConfiguredRule(it.key)
+        }
         dismissedUntil.entries.removeIf { now >= it.value }
         val activeHosts = observations.keys
         _alerts.value = _alerts.value
-            .filter { it.host in activeHosts && (dismissedUntil[it.host] ?: 0L) <= now }
+            .filter {
+                it.host in activeHosts &&
+                    (dismissedUntil[it.host] ?: 0L) <= now &&
+                    !isCoveredByConfiguredRule(it.host)
+            }
             .take(MAX_VISIBLE_ALERTS)
     }
 }
+
+private val DNS_LABEL_PATTERN = Regex("^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+private val LOCAL_DNS_SUFFIXES = listOf(
+    ".localhost", ".local", ".lan", ".internal", ".home", ".home.arpa",
+    ".test", ".invalid", ".example", ".arpa"
+)
 
 internal fun isMonitorableDnsHost(hostname: String): Boolean {
     val host = hostname.lowercase().trim().trimEnd('.')
     if (host.length !in 3..253 || !host.contains('.')) return false
     if (DnsPacketCodec.ipStringToInt(host) != null) return false
+    if (host == "localhost" || LOCAL_DNS_SUFFIXES.any(host::endsWith)) return false
 
-    val localSuffixes = listOf(
-        ".localhost", ".local", ".lan", ".internal", ".home", ".home.arpa",
-        ".test", ".invalid", ".example", ".arpa"
-    )
-    if (host == "localhost" || localSuffixes.any(host::endsWith)) return false
-
-    val labelPattern = Regex("^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
     val labels = host.split('.')
-    return labels.size >= 2 && labels.all { labelPattern.matches(it) }
+    return labels.size >= 2 && labels.all { DNS_LABEL_PATTERN.matches(it) }
 }
 
 internal fun assessDnsAnomaly(

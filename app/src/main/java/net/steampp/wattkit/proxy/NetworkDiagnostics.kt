@@ -371,6 +371,7 @@ object NetworkDiagnostics {
         if (host.contains(':')) return@withContext invalidReport("暂不支持 IPv6 字面地址，请输入域名或 IPv4 地址")
         if (port !in 1..65535) return@withContext invalidReport("端口无效")
 
+        val isIpv4Literal = DnsPacketCodec.ipStringToInt(host) != null
         val normalizedUrl = uri.toASCIIString()
         val stages = mutableListOf<UrlDiagnosticStage>()
 
@@ -385,7 +386,11 @@ object NetworkDiagnostics {
         val systemDnsLatency = System.currentTimeMillis() - systemDnsStart
 
         val dohStart = System.currentTimeMillis()
-        val dohResults = DoHResolver.resolveCandidates(host)
+        val dohResults = if (isIpv4Literal) {
+            listOf(ResolvedDnsResult(host, "字面 IPv4", 0))
+        } else {
+            DoHResolver.resolveCandidates(host)
+        }
         val dohLatency = System.currentTimeMillis() - dohStart
         val dohIps = dohResults.map { it.ip }.toSet()
         val systemIpv4 = systemDnsIps.filter { DnsPacketCodec.ipStringToInt(it) != null }
@@ -468,6 +473,24 @@ object NetworkDiagnostics {
         )
 
         val isHttps = scheme == "https"
+        if (tcpSuccesses.isEmpty()) {
+            stages += UrlDiagnosticStage(
+                id = "tls",
+                title = if (isHttps) "TLS / HTTP" else "HTTP",
+                status = DiagnosticStageStatus.INFO,
+                detail = "候选地址 TCP 端口 $port 均不可达，跳过后续 TLS/HTTP 握手尝试"
+            )
+            return@withContext UrlDiagnosticReport(
+                normalizedUrl = normalizedUrl,
+                host = host,
+                port = port,
+                stages = stages,
+                summary = "DoH 返回的候选地址无法建立 TCP $port 连接，请检查当前网络连通性、防火墙或切换 DoH 节点后重试。",
+                recommendedStrategy = null,
+                recommendedTlsMode = null
+            )
+        }
+
         val probes = if (isHttps) {
             listOf(
                 Triple("TLS 直连（无分片）", false, TlsDesyncMode.ADAPTIVE),
@@ -509,7 +532,7 @@ object NetworkDiagnostics {
             )
             if (reached) {
                 successfulHttpCode = outcome.httpCode
-                if (port == 443 && isHttps) {
+                if (port == 443 && isHttps && !isIpv4Literal) {
                     recommendedStrategy = if (fragment) {
                         AccelerationStrategy.DOH_TLS_FRAGMENT
                     } else {
@@ -524,6 +547,8 @@ object NetworkDiagnostics {
         val summary = when {
             successfulHttpCode == 0 ->
                 "未能完成严格 TLS/HTTP 探测。请结合 DNS 与 TCP 阶段定位问题；当前结果不足以单独断言 DNS 污染。"
+            isIpv4Literal ->
+                "目标 IPv4 地址已完成连通性探测，但域名分流规则仅适用于域名，不能为纯 IP 创建加速规则。"
             !isHttps ->
                 "HTTP 目标可达，但没有验证 TLS；不能据此推荐 HTTPS 加速规则。"
             port != 443 ->
@@ -560,6 +585,7 @@ object NetworkDiagnostics {
     private fun probeTcp(ip: String, port: Int, timeoutMs: Int): Boolean {
         return try {
             Socket().use { socket ->
+                try { socket.bind(null) } catch (_: Exception) {}
                 DoHResolver.protectTcpSocket(socket)
                 socket.tcpNoDelay = true
                 socket.connect(InetSocketAddress(ip, port), timeoutMs)

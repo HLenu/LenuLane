@@ -143,12 +143,21 @@ fun SettingsScreen() {
             RuleManager.setTlsDesyncMode(recommendedMode)
         }
 
-        val existingCustom = RuleManager.snapshotRules().firstOrNull { rule ->
+        val snapshot = RuleManager.snapshotRules()
+        val existingRule = snapshot.firstOrNull { rule ->
             rule.isCustom && rule.domains.any { it.equals(report.host, ignoreCase = true) }
+        } ?: snapshot.firstOrNull { rule ->
+            rule.domains.any { rawPattern ->
+                val pattern = rawPattern.lowercase().trim().trimEnd('.').removePrefix("*.")
+                pattern.isNotEmpty() && (
+                    report.host.equals(pattern, ignoreCase = true) ||
+                        report.host.endsWith(".$pattern", ignoreCase = true)
+                )
+            }
         }
-        val saved = if (existingCustom != null) {
-            RuleManager.setRuleEnabled(existingCustom.id, true)
-            RuleManager.setRuleStrategy(existingCustom.id, strategy)
+        val saved = if (existingRule != null) {
+            RuleManager.setRuleEnabled(existingRule.id, true)
+            RuleManager.setRuleStrategy(existingRule.id, strategy)
             true
         } else {
             RuleManager.addCustomRule(
@@ -158,9 +167,16 @@ fun SettingsScreen() {
                 strategy = strategy
             )
         }
+        if (saved) {
+            DnsPollutionRadar.markRuleAdded(report.host)
+        }
         Toast.makeText(
             context,
-            if (saved) "已添加 ${report.host} 加速规则" else "规则创建失败，请检查域名",
+            when {
+                !saved -> "规则创建失败，请检查域名"
+                existingRule != null -> "已启用并更新 ${existingRule.name} 规则"
+                else -> "已添加 ${report.host} 加速规则"
+            },
             Toast.LENGTH_LONG
         ).show()
     }
