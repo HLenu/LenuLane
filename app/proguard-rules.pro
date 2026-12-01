@@ -12,6 +12,7 @@
 -keep class net.steampp.wattkit.App { <init>(); }
 -keep class net.steampp.wattkit.MainActivity { <init>(); }
 -keep class net.steampp.wattkit.vpn.WattVpnService { <init>(); }
+-keep class net.steampp.wattkit.vpn.LenuLaneTileService { <init>(); }
 
 # --- Keep Compose 1.6 LocalLifecycleOwner getter for lifecycle-runtime-compose 2.8.x reflection (b/346808608, b/352521696) ---
 -keep public class androidx.compose.ui.platform.AndroidCompositionLocals_androidKt {
