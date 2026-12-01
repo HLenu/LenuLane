@@ -1,5 +1,6 @@
 package net.steampp.wattkit.proxy
 
+import net.steampp.wattkit.vpn.WattVpnService
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -54,5 +55,33 @@ class DnsPollutionRadarTest {
         assertFalse(isMonitorableDnsHost("router.lan"))
         assertFalse(isMonitorableDnsHost("localhost"))
         assertFalse(isMonitorableDnsHost("192.168.1.1"))
+    }
+
+    @Test
+    fun vpnTransitioningStatusHelperMatchesLifecycleStates() {
+        assertTrue(WattVpnService.isTransitioningStatus(WattVpnService.STATUS_STARTING))
+        assertTrue(WattVpnService.isTransitioningStatus(WattVpnService.STATUS_ESTABLISHING))
+        assertTrue(WattVpnService.isTransitioningStatus(WattVpnService.STATUS_STOPPING))
+        assertFalse(WattVpnService.isTransitioningStatus(WattVpnService.STATUS_IDLE))
+        assertFalse(WattVpnService.isTransitioningStatus(WattVpnService.STATUS_RUNNING))
+        assertFalse(WattVpnService.isTransitioningStatus(WattVpnService.STATUS_FAILED))
+    }
+
+    @Test
+    fun markRuleAddedClearsCoveredSubdomainObservations() {
+        val added = RuleManager.addCustomRule(
+            name = "RadarTestRule",
+            domainInput = "radar-unit-example.org"
+        )
+        assertTrue(added)
+        val customId = RuleManager.allRules.first().id
+        try {
+            // Covered hosts must be ignored by passive radar
+            DnsPollutionRadar.observeResponse("sub.radar-unit-example.org", listOf("0.0.0.0"))
+            DnsPollutionRadar.markRuleAdded("radar-unit-example.org")
+            assertTrue(DnsPollutionRadar.alerts.value.none { it.host.endsWith("radar-unit-example.org") })
+        } finally {
+            RuleManager.removeCustomRule(customId)
+        }
     }
 }
