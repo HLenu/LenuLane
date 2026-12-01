@@ -9,8 +9,11 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.PersistableBundle
+import android.util.Log
 import android.view.WindowManager
 import android.widget.Toast
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -67,12 +70,19 @@ fun AuthenticatorScreen() {
             BiometricManager.Authenticators.BIOMETRIC_STRONG or
                 BiometricManager.Authenticators.DEVICE_CREDENTIAL
         } else {
-            BiometricManager.Authenticators.BIOMETRIC_STRONG
+            BiometricManager.Authenticators.BIOMETRIC_WEAK
         }
     }
     val biometricAvailable = remember(context, biometricAuthenticators) {
-        BiometricManager.from(context).canAuthenticate(biometricAuthenticators) ==
-            BiometricManager.BIOMETRIC_SUCCESS
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            BiometricManager.from(context).canAuthenticate(biometricAuthenticators) ==
+                BiometricManager.BIOMETRIC_SUCCESS
+        } else {
+            val status = BiometricManager.from(context).canAuthenticate(biometricAuthenticators)
+            val keyguardSecure = (context.getSystemService(Context.KEYGUARD_SERVICE) as? android.app.KeyguardManager)
+                ?.isDeviceSecure == true
+            status == BiometricManager.BIOMETRIC_SUCCESS || keyguardSecure
+        }
     }
     val biometricActivity = context as? FragmentActivity
     var requireBiometricUnlock by remember {
@@ -88,11 +98,11 @@ fun AuthenticatorScreen() {
             biometricError = null
             return@LaunchedEffect
         }
+        if (biometricUnlocked) return@LaunchedEffect
 
-        biometricUnlocked = false
         val activity = biometricActivity
         if (!biometricAvailable || activity == null) {
-            biometricError = "设备没有可用的强生物识别能力"
+            biometricError = "设备当前没有可用的生物识别或锁屏凭据"
             return@LaunchedEffect
         }
 
@@ -117,12 +127,18 @@ fun AuthenticatorScreen() {
         val promptBuilder = BiometricPrompt.PromptInfo.Builder()
             .setTitle("解锁 LenuLane 令牌")
             .setSubtitle("验证身份后查看 Steam Guard 验证码")
-            .setAllowedAuthenticators(biometricAuthenticators)
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
-            promptBuilder.setNegativeButtonText("取消")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            promptBuilder.setAllowedAuthenticators(biometricAuthenticators)
+        } else {
+            @Suppress("DEPRECATION")
+            promptBuilder.setDeviceCredentialAllowed(true)
         }
-        val promptInfo = promptBuilder.build()
-        prompt.authenticate(promptInfo)
+        try {
+            prompt.authenticate(promptBuilder.build())
+        } catch (e: Exception) {
+            Log.w("AuthenticatorScreen", "BiometricPrompt failed: ${e.message}")
+            biometricError = "无法拉起系统身份验证：${e.message ?: e.javaClass.simpleName}"
+        }
     }
 
     DisposableEffect(context) {
@@ -166,8 +182,20 @@ fun AuthenticatorScreen() {
     var exportPassphrase by remember { mutableStateOf("") }
     var confirmExportPassphrase by remember { mutableStateOf("") }
     var importPassphrase by remember { mutableStateOf("") }
+    var importPasswordError by remember { mutableStateOf<String?>(null) }
+    var isExportingBackup by remember { mutableStateOf(false) }
+    var isImportingBackup by remember { mutableStateOf(false) }
     var pendingExportBytes by remember { mutableStateOf<ByteArray?>(null) }
     var pendingImportBytes by remember { mutableStateOf<ByteArray?>(null) }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            pendingExportBytes?.fill(0)
+            pendingExportBytes = null
+            pendingImportBytes?.fill(0)
+            pendingImportBytes = null
+        }
+    }
 
     var remainingSeconds by remember { mutableIntStateOf(SteamTotp.getRemainingSeconds()) }
     var timeSlice by remember { mutableLongStateOf(SteamTotp.currentSyncedTimeSeconds() / 30L) }
@@ -183,17 +211,28 @@ fun AuthenticatorScreen() {
         pendingExportBytes = null
         if (uri != null && bytes != null) {
             coroutineScope.launch {
-                val saved = withContext(Dispatchers.IO) {
-                    val output = context.contentResolver.openOutputStream(uri, "w")
-                    if (output == null) false else {
-                        output.use { it.write(bytes); it.flush() }
-                        true
+                val saved = try {
+                    withContext(Dispatchers.IO) {
+                        val output = context.contentResolver.openOutputStream(uri, "w")
+                        if (output == null) {
+                            false
+                        } else {
+                            output.use {
+                                it.write(bytes)
+                                it.flush()
+                            }
+                            true
+                        }
                     }
+                } catch (e: Exception) {
+                    Log.w("AuthenticatorScreen", "Failed to write encrypted backup: ${e.message}")
+                    false
+                } finally {
+                    bytes.fill(0)
                 }
-                bytes.fill(0)
                 Toast.makeText(
                     context,
-                    if (saved) "加密备份已保存" else "无法写入备份文件",
+                    if (saved) "加密备份已保存" else "无法写入备份文件，请检查存储权限或剩余空间",
                     Toast.LENGTH_LONG
                 ).show()
             }
@@ -207,32 +246,51 @@ fun AuthenticatorScreen() {
     ) { uri ->
         if (uri != null) {
             coroutineScope.launch {
-                val bytes = withContext(Dispatchers.IO) {
-                    context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                }
-                if (bytes == null) {
-                    Toast.makeText(context, "无法读取所选文件", Toast.LENGTH_LONG).show()
-                } else if (bytes.size > 2 * 1024 * 1024) {
-                    bytes.fill(0)
-                    Toast.makeText(context, "文件超过 2 MiB，已拒绝导入", Toast.LENGTH_LONG).show()
-                } else if (PortableBackupCrypto.isBackupFile(bytes)) {
-                    pendingImportBytes = bytes
-                    showImportPasswordDialog = true
-                } else {
-                    val rawText = String(bytes, Charsets.UTF_8)
-                    bytes.fill(0)
-                    val imported = withContext(Dispatchers.IO) {
-                        storage.importFlexibleText(rawText)
+                val readResult = withContext(Dispatchers.IO) {
+                    try {
+                        context.contentResolver.openInputStream(uri)?.use { stream ->
+                            readBoundedBytes(stream, MAX_BACKUP_FILE_BYTES)
+                        } ?: BoundedReadResult.IoError
+                    } catch (e: Exception) {
+                        Log.w("AuthenticatorScreen", "Failed to read selected import file: ${e.message}")
+                        BoundedReadResult.IoError
                     }
-                    hasDecryptError = storage.hasDecryptionError()
-                    if (imported > 0) {
-                        accounts = withContext(Dispatchers.IO) { storage.getAccounts() }
-                        selectedIndex = (accounts.size - 1).coerceAtLeast(0)
-                        Toast.makeText(context, "已从文件导入 $imported 个令牌账号", Toast.LENGTH_SHORT).show()
-                    } else if (hasDecryptError) {
-                        Toast.makeText(context, "本地加密库异常，已拒绝导入以保护原数据", Toast.LENGTH_LONG).show()
-                    } else {
-                        Toast.makeText(context, "文件格式不受支持或没有有效账号", Toast.LENGTH_LONG).show()
+                }
+                when (readResult) {
+                    BoundedReadResult.IoError -> {
+                        Toast.makeText(context, "无法读取所选文件", Toast.LENGTH_LONG).show()
+                    }
+                    BoundedReadResult.TooLarge -> {
+                        Toast.makeText(context, "文件超过 2 MiB，已拒绝导入", Toast.LENGTH_LONG).show()
+                    }
+                    is BoundedReadResult.Success -> {
+                        val bytes = readResult.bytes
+                        if (PortableBackupCrypto.isBackupFile(bytes)) {
+                            pendingImportBytes?.fill(0)
+                            pendingImportBytes = bytes
+                            importPassphrase = ""
+                            importPasswordError = null
+                            showImportPasswordDialog = true
+                        } else {
+                            val rawText = try {
+                                String(bytes, Charsets.UTF_8)
+                            } finally {
+                                bytes.fill(0)
+                            }
+                            val imported = withContext(Dispatchers.IO) {
+                                storage.importFlexibleText(rawText)
+                            }
+                            hasDecryptError = storage.hasDecryptionError()
+                            if (imported > 0) {
+                                accounts = withContext(Dispatchers.IO) { storage.getAccounts() }
+                                selectedIndex = (accounts.size - 1).coerceAtLeast(0)
+                                Toast.makeText(context, "已从文件导入 $imported 个令牌账号", Toast.LENGTH_SHORT).show()
+                            } else if (hasDecryptError) {
+                                Toast.makeText(context, "本地加密库异常，已拒绝导入以保护原数据", Toast.LENGTH_LONG).show()
+                            } else {
+                                Toast.makeText(context, "文件格式不受支持或没有有效账号", Toast.LENGTH_LONG).show()
+                            }
+                        }
                     }
                 }
             }
@@ -285,8 +343,27 @@ fun AuthenticatorScreen() {
                 fontSize = 13.sp
             )
             Spacer(modifier = Modifier.height(20.dp))
-            Button(onClick = { biometricAttempt++ }, enabled = biometricAvailable) {
-                Text("重新验证")
+            if (biometricAvailable) {
+                Button(onClick = { biometricAttempt++ }) {
+                    Text("重新验证")
+                }
+            } else {
+                Text(
+                    "系统未检测到已录入的生物识别或锁屏凭据。为避免令牌被永久锁死，你可以关闭此项保护后继续访问。",
+                    color = CupertinoColors.tertiaryLabel,
+                    fontSize = 12.sp
+                )
+                Spacer(modifier = Modifier.height(14.dp))
+                OutlinedButton(
+                    onClick = {
+                        requireBiometricUnlock = false
+                        biometricUnlocked = true
+                        biometricError = null
+                        preferences.edit().putBoolean("require_biometric_unlock", false).apply()
+                    }
+                ) {
+                    Text("关闭生物识别锁并进入")
+                }
             }
         }
         return
@@ -852,8 +929,8 @@ fun AuthenticatorScreen() {
                 footer = "LenuLane 令牌遵循 Steam Guard RFC-6238 规范，经 Android Keystore AES-256-GCM 加密落盘，且时钟校准独立于加速开关运行。"
             ) {
                 CupertinoCell(
-                    title = "进入令牌页时需要生物识别",
-                    subtitle = if (biometricAvailable) "每次重新进入令牌页时验证身份" else "此设备未设置可用的强生物识别",
+                    title = "进入令牌页时需要身份验证",
+                    subtitle = if (biometricAvailable) "每次重新进入令牌页时验证生物识别或设备锁屏" else "此设备未设置可用的生物识别或锁屏凭据",
                     icon = Icons.Default.Fingerprint,
                     iconBackgroundColor = CupertinoColors.systemIndigo,
                     trailingContent = {
@@ -861,15 +938,17 @@ fun AuthenticatorScreen() {
                             checked = requireBiometricUnlock,
                             onCheckedChange = { enabled ->
                                 if (enabled && !biometricAvailable) {
-                                    Toast.makeText(context, "请先在系统设置中录入生物识别", Toast.LENGTH_LONG).show()
+                                    Toast.makeText(context, "请先在系统设置中录入生物识别或锁屏密码", Toast.LENGTH_LONG).show()
                                 } else {
                                     requireBiometricUnlock = enabled
-                                    biometricUnlocked = !enabled
                                     biometricError = null
                                     preferences.edit().putBoolean("require_biometric_unlock", enabled).apply()
+                                    if (enabled) {
+                                        Toast.makeText(context, "已开启，下次进入令牌页时需要验证身份", Toast.LENGTH_SHORT).show()
+                                    }
                                 }
                             },
-                            enabled = biometricAvailable
+                            enabled = biometricAvailable || requireBiometricUnlock
                         )
                     }
                 )
@@ -935,21 +1014,28 @@ fun AuthenticatorScreen() {
                 TextButton(
                     onClick = {
                         val removedIndex = accounts.indexOfFirst { it.id == account.id }
-                        val removed = storage.removeAccount(account.id)
-                        hasDecryptError = storage.hasDecryptionError()
-                        if (removed) {
-                            accounts = storage.getAccounts()
-                            selectedIndex = when {
-                                accounts.isEmpty() -> 0
-                                selectedIndex > removedIndex -> selectedIndex - 1
-                                selectedIndex == removedIndex -> removedIndex.coerceAtMost(accounts.lastIndex)
-                                else -> selectedIndex
-                            }
-                            Toast.makeText(context, "已删除账号 ${account.accountName}", Toast.LENGTH_SHORT).show()
-                        } else {
-                            Toast.makeText(context, "加密库解密异常，已拒绝修改以保护原数据", Toast.LENGTH_LONG).show()
-                        }
                         pendingDeleteAccount = null
+                        coroutineScope.launch {
+                            val (removed, updated, decryptErr) = withContext(Dispatchers.IO) {
+                                val ok = storage.removeAccount(account.id)
+                                val err = storage.hasDecryptionError()
+                                val list = if (ok) storage.getAccounts() else emptyList()
+                                Triple(ok, list, err)
+                            }
+                            hasDecryptError = decryptErr
+                            if (removed) {
+                                accounts = updated
+                                selectedIndex = when {
+                                    accounts.isEmpty() -> 0
+                                    selectedIndex > removedIndex -> selectedIndex - 1
+                                    selectedIndex == removedIndex -> removedIndex.coerceAtMost(accounts.lastIndex)
+                                    else -> selectedIndex
+                                }
+                                Toast.makeText(context, "已删除账号 ${account.accountName}", Toast.LENGTH_SHORT).show()
+                            } else {
+                                Toast.makeText(context, "加密库解密异常，已拒绝修改以保护原数据", Toast.LENGTH_LONG).show()
+                            }
+                        }
                     }
                 ) {
                     Text("删除", color = CupertinoColors.systemRed, fontWeight = FontWeight.Bold)
@@ -1015,15 +1101,22 @@ fun AuthenticatorScreen() {
                                 accountName = inputName.trim(),
                                 sharedSecret = inputSecret.trim()
                             )
-                            val saved = storage.addAccount(newAcc)
-                            hasDecryptError = storage.hasDecryptionError()
-                            if (saved) {
-                                accounts = storage.getAccounts()
-                                selectedIndex = accounts.indexOfFirst { it.id == newAcc.id }.coerceAtLeast(0)
-                                showManualAddDialog = false
-                                Toast.makeText(context, "已加密保存令牌账号", Toast.LENGTH_SHORT).show()
-                            } else {
-                                Toast.makeText(context, "加密库解密异常，已拒绝写入以保护原数据", Toast.LENGTH_LONG).show()
+                            coroutineScope.launch {
+                                val (saved, updated, decryptErr) = withContext(Dispatchers.IO) {
+                                    val ok = storage.addAccount(newAcc)
+                                    val err = storage.hasDecryptionError()
+                                    val list = if (ok) storage.getAccounts() else emptyList()
+                                    Triple(ok, list, err)
+                                }
+                                hasDecryptError = decryptErr
+                                if (saved) {
+                                    accounts = updated
+                                    selectedIndex = accounts.indexOfFirst { it.id == newAcc.id }.coerceAtLeast(0)
+                                    showManualAddDialog = false
+                                    Toast.makeText(context, "已加密保存令牌账号", Toast.LENGTH_SHORT).show()
+                                } else {
+                                    Toast.makeText(context, "加密库解密异常，已拒绝写入以保护原数据", Toast.LENGTH_LONG).show()
+                                }
                             }
                         }
                     }
@@ -1073,17 +1166,25 @@ fun AuthenticatorScreen() {
             confirmButton = {
                 TextButton(
                     onClick = {
-                        val imported = storage.importFlexibleText(inputJson)
-                        hasDecryptError = storage.hasDecryptionError()
-                        if (imported > 0) {
-                            accounts = storage.getAccounts()
-                            selectedIndex = (accounts.size - 1).coerceAtLeast(0)
-                            showMaFileDialog = false
-                            Toast.makeText(context, "已成功导入 $imported 个令牌账号", Toast.LENGTH_SHORT).show()
-                        } else if (hasDecryptError) {
-                            Toast.makeText(context, "加密库解密异常，已拒绝导入以保护原数据", Toast.LENGTH_LONG).show()
-                        } else {
-                            Toast.makeText(context, "格式解析失败或 secret 无效", Toast.LENGTH_LONG).show()
+                        val rawInput = inputJson
+                        coroutineScope.launch {
+                            val (imported, updated, decryptErr) = withContext(Dispatchers.IO) {
+                                val count = storage.importFlexibleText(rawInput)
+                                val err = storage.hasDecryptionError()
+                                val list = if (count > 0) storage.getAccounts() else emptyList()
+                                Triple(count, list, err)
+                            }
+                            hasDecryptError = decryptErr
+                            if (imported > 0) {
+                                accounts = updated
+                                selectedIndex = (accounts.size - 1).coerceAtLeast(0)
+                                showMaFileDialog = false
+                                Toast.makeText(context, "已成功导入 $imported 个令牌账号", Toast.LENGTH_SHORT).show()
+                            } else if (hasDecryptError) {
+                                Toast.makeText(context, "加密库解密异常，已拒绝导入以保护原数据", Toast.LENGTH_LONG).show()
+                            } else {
+                                Toast.makeText(context, "格式解析失败或 secret 无效", Toast.LENGTH_LONG).show()
+                            }
                         }
                     }
                 ) {
@@ -1136,6 +1237,7 @@ fun AuthenticatorScreen() {
             },
             confirmButton = {
                 TextButton(
+                    enabled = !isExportingBackup,
                     onClick = {
                         when {
                             exportPassphrase.length < 10 ->
@@ -1143,18 +1245,24 @@ fun AuthenticatorScreen() {
                             exportPassphrase != confirmExportPassphrase ->
                                 Toast.makeText(context, "两次输入的口令不一致", Toast.LENGTH_SHORT).show()
                             else -> {
+                                isExportingBackup = true
                                 val password = exportPassphrase.toCharArray()
                                 coroutineScope.launch {
-                                    val backup = withContext(Dispatchers.IO) {
-                                        storage.exportEncryptedBackup(password)
+                                    val backup = try {
+                                        withContext(Dispatchers.IO) {
+                                            storage.exportEncryptedBackup(password)
+                                        }
+                                    } finally {
+                                        password.fill(0.toChar())
                                     }
-                                    password.fill(0.toChar())
+                                    isExportingBackup = false
                                     exportPassphrase = ""
                                     confirmExportPassphrase = ""
                                     showExportPasswordDialog = false
                                     if (backup == null) {
                                         Toast.makeText(context, "令牌库不可读取或没有可导出的账号", Toast.LENGTH_LONG).show()
                                     } else {
+                                        pendingExportBytes?.fill(0)
                                         pendingExportBytes = backup
                                         exportDocumentLauncher.launch("LenuLane-backup.llbackup")
                                     }
@@ -1163,7 +1271,11 @@ fun AuthenticatorScreen() {
                         }
                     }
                 ) {
-                    Text("生成文件", color = CupertinoColors.brandPrimary, fontWeight = FontWeight.Bold)
+                    Text(
+                        if (isExportingBackup) "加密中…" else "生成文件",
+                        color = CupertinoColors.brandPrimary,
+                        fontWeight = FontWeight.Bold
+                    )
                 }
             },
             dismissButton = {
@@ -1183,10 +1295,13 @@ fun AuthenticatorScreen() {
     if (showImportPasswordDialog) {
         AlertDialog(
             onDismissRequest = {
-                showImportPasswordDialog = false
-                importPassphrase = ""
-                pendingImportBytes?.fill(0)
-                pendingImportBytes = null
+                if (!isImportingBackup) {
+                    showImportPasswordDialog = false
+                    importPassphrase = ""
+                    importPasswordError = null
+                    pendingImportBytes?.fill(0)
+                    pendingImportBytes = null
+                }
             },
             containerColor = CupertinoColors.secondarySystemGroupedBackground,
             title = { Text("解锁加密备份", fontWeight = FontWeight.Bold) },
@@ -1200,49 +1315,82 @@ fun AuthenticatorScreen() {
                     Spacer(modifier = Modifier.height(12.dp))
                     OutlinedTextField(
                         value = importPassphrase,
-                        onValueChange = { importPassphrase = it },
+                        onValueChange = {
+                            importPassphrase = it
+                            if (importPasswordError != null) importPasswordError = null
+                        },
                         label = { Text("备份口令") },
                         singleLine = true,
+                        isError = importPasswordError != null,
                         visualTransformation = PasswordVisualTransformation(),
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password)
                     )
+                    if (importPasswordError != null) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = importPasswordError!!,
+                            color = CupertinoColors.systemRed,
+                            fontSize = 12.sp
+                        )
+                    }
                 }
             },
             confirmButton = {
                 TextButton(
+                    enabled = !isImportingBackup && importPassphrase.isNotEmpty(),
                     onClick = {
                         val bytes = pendingImportBytes
                         if (bytes != null) {
+                            isImportingBackup = true
                             val password = importPassphrase.toCharArray()
                             coroutineScope.launch {
-                                val imported = withContext(Dispatchers.IO) {
-                                    storage.importEncryptedBackup(bytes, password)
+                                val imported = try {
+                                    withContext(Dispatchers.IO) {
+                                        storage.importEncryptedBackup(bytes, password)
+                                    }
+                                } finally {
+                                    password.fill(0.toChar())
                                 }
-                                password.fill(0.toChar())
-                                bytes.fill(0)
-                                pendingImportBytes = null
-                                importPassphrase = ""
-                                showImportPasswordDialog = false
+                                isImportingBackup = false
                                 hasDecryptError = storage.hasDecryptionError()
                                 if (imported > 0) {
+                                    bytes.fill(0)
+                                    pendingImportBytes = null
+                                    importPassphrase = ""
+                                    importPasswordError = null
+                                    showImportPasswordDialog = false
                                     accounts = withContext(Dispatchers.IO) { storage.getAccounts() }
                                     selectedIndex = (accounts.size - 1).coerceAtLeast(0)
                                     Toast.makeText(context, "已恢复 $imported 个令牌账号", Toast.LENGTH_SHORT).show()
+                                } else if (hasDecryptError) {
+                                    bytes.fill(0)
+                                    pendingImportBytes = null
+                                    importPassphrase = ""
+                                    importPasswordError = null
+                                    showImportPasswordDialog = false
+                                    Toast.makeText(context, "本地令牌库解密异常，已拒绝写入以保护原数据", Toast.LENGTH_LONG).show()
                                 } else {
-                                    Toast.makeText(context, "口令错误、备份损坏或本地令牌库不可写入", Toast.LENGTH_LONG).show()
+                                    importPassphrase = ""
+                                    importPasswordError = "口令错误或备份文件已损坏，请重新输入口令"
                                 }
                             }
                         }
                     }
                 ) {
-                    Text("解密并导入", color = CupertinoColors.brandPrimary, fontWeight = FontWeight.Bold)
+                    Text(
+                        if (isImportingBackup) "解密中…" else "解密并导入",
+                        color = CupertinoColors.brandPrimary,
+                        fontWeight = FontWeight.Bold
+                    )
                 }
             },
             dismissButton = {
                 TextButton(
+                    enabled = !isImportingBackup,
                     onClick = {
                         showImportPasswordDialog = false
                         importPassphrase = ""
+                        importPasswordError = null
                         pendingImportBytes?.fill(0)
                         pendingImportBytes = null
                     }
@@ -1252,4 +1400,30 @@ fun AuthenticatorScreen() {
             }
         )
     }
+}
+
+private const val MAX_BACKUP_FILE_BYTES = 2 * 1024 * 1024
+
+internal sealed interface BoundedReadResult {
+    data class Success(val bytes: ByteArray) : BoundedReadResult
+    object TooLarge : BoundedReadResult
+    object IoError : BoundedReadResult
+}
+
+internal fun readBoundedBytes(input: InputStream, maxBytes: Int): BoundedReadResult {
+    val buffer = ByteArray(8192)
+    val output = ByteArrayOutputStream()
+    var total = 0
+    while (true) {
+        val read = input.read(buffer)
+        if (read <= 0) break
+        total += read
+        if (total > maxBytes) {
+            buffer.fill(0)
+            return BoundedReadResult.TooLarge
+        }
+        output.write(buffer, 0, read)
+    }
+    buffer.fill(0)
+    return BoundedReadResult.Success(output.toByteArray())
 }
