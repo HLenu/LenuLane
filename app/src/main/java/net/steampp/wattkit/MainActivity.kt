@@ -12,10 +12,8 @@ import android.widget.Toast
 import androidx.fragment.app.FragmentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
-import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.*
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
@@ -45,6 +43,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import net.steampp.wattkit.ui.cupertino.AppAppearance
@@ -60,6 +59,64 @@ import net.steampp.wattkit.vpn.WattVpnService
 class MainActivity : FragmentActivity() {
     companion object {
         const val EXTRA_INITIAL_TAB = "net.steampp.wattkit.extra.INITIAL_TAB"
+        // Fixed, low request codes: the ActivityResultContracts launchers route through
+        // FragmentActivity.startActivityForResult, whose registry request codes can exceed
+        // 0xFFFF and make the framework throw "Can only use lower 16 bits for requestCode".
+        private const val RC_POST_NOTIFICATIONS = 4201
+        private const val RC_VPN_CONSENT = 4202
+    }
+
+    private var onNotificationPermissionResult: ((Boolean) -> Unit)? = null
+    private var onVpnConsentResult: ((Boolean) -> Unit)? = null
+
+    fun requestNotificationPermissionThen(onResult: (Boolean) -> Unit) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            onResult(true)
+            return
+        }
+        onNotificationPermissionResult = onResult
+        ActivityCompat.requestPermissions(
+            this,
+            arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+            RC_POST_NOTIFICATIONS
+        )
+    }
+
+    fun requestVpnConsentThen(onResult: (Boolean) -> Unit) {
+        val prepareIntent = VpnService.prepare(this)
+        if (prepareIntent == null) {
+            onResult(true)
+            return
+        }
+        onVpnConsentResult = onResult
+        try {
+            startActivityForResult(prepareIntent, RC_VPN_CONSENT)
+        } catch (_: Exception) {
+            onVpnConsentResult = null
+            onResult(false)
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == RC_POST_NOTIFICATIONS) {
+            val callback = onNotificationPermissionResult
+            onNotificationPermissionResult = null
+            callback?.invoke(grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED)
+        }
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == RC_VPN_CONSENT) {
+            val callback = onVpnConsentResult
+            onVpnConsentResult = null
+            callback?.invoke(resultCode == Activity.RESULT_OK)
+        }
     }
 
     private val selectedTabState = mutableIntStateOf(0)
@@ -140,36 +197,19 @@ fun WattKitCupertinoApp(selectedTabState: MutableIntState) {
         ContextCompat.startForegroundService(context, intent)
     }
 
-    val vpnLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.StartActivityForResult()
-    ) { result ->
-        if (result.resultCode == Activity.RESULT_OK) {
-            startVpnService()
-        } else {
-            Toast.makeText(context, "VPN 授权已取消，加速未能启动", Toast.LENGTH_SHORT).show()
-        }
-    }
-
     fun beginVpnStart() {
-        val prepareIntent = VpnService.prepare(context)
-        if (prepareIntent != null) {
-            vpnLauncher.launch(prepareIntent)
-        } else {
+        val activity = context as? MainActivity
+        if (activity != null) {
+            activity.requestVpnConsentThen { granted ->
+                if (granted) {
+                    startVpnService()
+                } else {
+                    Toast.makeText(context, "VPN 授权已取消，加速未能启动", Toast.LENGTH_SHORT).show()
+                }
+            }
+        } else if (VpnService.prepare(context) == null) {
             startVpnService()
         }
-    }
-
-    val notificationPermissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        if (!granted) {
-            Toast.makeText(
-                context,
-                "通知权限未开启，VPN 仍可运行，但通知可能不会显示在通知栏",
-                Toast.LENGTH_LONG
-            ).show()
-        }
-        beginVpnStart()
     }
 
     fun toggleVpn() {
@@ -192,7 +232,21 @@ fun WattKitCupertinoApp(selectedTabState: MutableIntState) {
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
-            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            val activity = context as? MainActivity
+            if (activity != null) {
+                activity.requestNotificationPermissionThen { granted ->
+                    if (!granted) {
+                        Toast.makeText(
+                            context,
+                            "通知权限未开启，VPN 仍可运行，但通知可能不会显示在通知栏",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                    beginVpnStart()
+                }
+            } else {
+                beginVpnStart()
+            }
         } else {
             beginVpnStart()
         }
