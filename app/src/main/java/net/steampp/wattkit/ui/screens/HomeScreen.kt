@@ -662,7 +662,7 @@ private fun LaneFlowSummary(
             activeCount = directActive,
             totalRecent = totalRecent,
             recentBytes = directBytes,
-            color = CupertinoColors.brandSecondary
+            color = CupertinoColors.systemTeal
         )
 
         // 60s throughput sparkline (B9)
@@ -671,7 +671,7 @@ private fun LaneFlowSummary(
             ThroughputSparkline(
                 samples = speedHistory,
                 rxColor = CupertinoColors.brandPrimary,
-                txColor = CupertinoColors.brandSecondary
+                txColor = CupertinoColors.systemTeal
             )
         }
     }
@@ -683,9 +683,7 @@ private fun ThroughputSparkline(
     rxColor: Color,
     txColor: Color
 ) {
-    val peakBps = remember(samples) {
-        samples.maxOfOrNull { maxOf(it.rxBps, it.txBps) }?.coerceAtLeast(1024L) ?: 1024L
-    }
+    val peakBps = remember(samples) { samples.maxOf { maxOf(it.rxBps, it.txBps) } }
     Column(modifier = Modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -714,16 +712,18 @@ private fun ThroughputSparkline(
             if (count < 2) return@Canvas
             val w = size.width
             val h = size.height
-            val stepX = w / (count - 1).toFloat()
+            val endMs = samples.last().timestampMs
+            val yScale = peakBps.coerceAtLeast(1L).toFloat()
 
             val rxPath = Path()
             val rxFillPath = Path()
             val txPath = Path()
 
             samples.forEachIndexed { idx, sample ->
-                val x = idx * stepX
-                val rxY = h - (sample.rxBps.toFloat() / peakBps.toFloat()).coerceIn(0f, 1f) * (h - 4f) - 2f
-                val txY = h - (sample.txBps.toFloat() / peakBps.toFloat()).coerceIn(0f, 1f) * (h - 4f) - 2f
+                val ageFraction = ((endMs - sample.timestampMs) / 60_000f).coerceIn(0f, 1f)
+                val x = (1f - ageFraction) * w
+                val rxY = h - (sample.rxBps / yScale) * (h - 4f) - 2f
+                val txY = h - (sample.txBps / yScale) * (h - 4f) - 2f
                 if (idx == 0) {
                     rxPath.moveTo(x, rxY)
                     rxFillPath.moveTo(x, h)
@@ -818,7 +818,7 @@ private fun LaneFlowTrack(
                 fontSize = 13.sp,
                 fontWeight = FontWeight.Bold,
                 fontFamily = FontFamily.Monospace,
-                color = color
+                color = CupertinoColors.label
             )
         }
         Spacer(modifier = Modifier.height(6.dp))
@@ -857,8 +857,7 @@ private fun LaneFlowTrack(
             )
         }
     }
-}
-
+            }
 private fun formatLaneBytes(bytes: Long): String = when {
     bytes < 1024L -> "$bytes B"
     bytes < 1024L * 1024L -> String.format(Locale.US, "%.1f KB", bytes / 1024.0)

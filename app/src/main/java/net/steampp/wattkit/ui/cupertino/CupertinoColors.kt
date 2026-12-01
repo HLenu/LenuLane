@@ -76,7 +76,7 @@ object CupertinoColors {
         systemGray6 = Color(0xFFF2F3F6),
         label = Color(0xFF1A2336),
         secondaryLabel = Color(0xFF55627A),
-        tertiaryLabel = Color(0xFF65718A),
+        tertiaryLabel = Color(0xFF5F6C82),
         quaternaryLabel = Color(0xFFB5C0D4),
         separator = Color(0x2653699A),
         opaqueSeparator = Color(0xFFCFD8EA),
