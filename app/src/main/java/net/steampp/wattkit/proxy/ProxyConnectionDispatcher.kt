@@ -3,6 +3,7 @@ package net.steampp.wattkit.proxy
 import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.awaitCancellation
@@ -17,12 +18,14 @@ import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import net.steampp.wattkit.vpn.DnsPacketCodec
 import net.steampp.wattkit.vpn.FakeIpPool
+import net.steampp.wattkit.vpn.TunTcpSession
 import java.io.EOFException
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
+import kotlin.coroutines.EmptyCoroutineContext
 
 /**
  * Shared TCP relay engine used by both the in-process TUN engine (TunPacketEngine)
@@ -128,6 +131,52 @@ object ProxyConnectionDispatcher {
         targetPort: Int,
         vpnProtect: ((Socket) -> Boolean)?,
         onDownstreamEof: (() -> Unit)? = null
+    ): Boolean = relay(
+        clientRead = clientIn::read,
+        clientAvailable = clientIn::available,
+        clientWrite = { bytes, offset, length ->
+            clientOut.write(bytes, offset, length)
+            clientOut.flush()
+        },
+        initialHost = initialHost,
+        fallbackIp = fallbackIp,
+        targetPort = targetPort,
+        vpnProtect = vpnProtect,
+        onDownstreamEof = onDownstreamEof
+    )
+
+    internal suspend fun relayTunConnection(
+        client: TunTcpSession,
+        initialHost: String?,
+        fallbackIp: String,
+        targetPort: Int,
+        vpnProtect: (Socket) -> Boolean,
+        socketReads: CoroutineDispatcher,
+        socketWrites: CoroutineDispatcher
+    ): Boolean = relay(
+        clientRead = client::read,
+        clientAvailable = client::available,
+        clientWrite = client::write,
+        initialHost = initialHost,
+        fallbackIp = fallbackIp,
+        targetPort = targetPort,
+        vpnProtect = vpnProtect,
+        onDownstreamEof = client::finishDownstream,
+        socketReads = socketReads,
+        socketWrites = socketWrites
+    )
+
+    private suspend fun relay(
+        clientRead: suspend (ByteArray, Int, Int) -> Int,
+        clientAvailable: () -> Int,
+        clientWrite: suspend (ByteArray, Int, Int) -> Unit,
+        initialHost: String?,
+        fallbackIp: String?,
+        targetPort: Int,
+        vpnProtect: ((Socket) -> Boolean)?,
+        onDownstreamEof: (() -> Unit)?,
+        socketReads: CoroutineDispatcher? = null,
+        socketWrites: CoroutineDispatcher? = null
     ): Boolean = withContext(Dispatchers.IO) {
         val cleanInitialHost = initialHost?.takeIf { it.isNotBlank() && DnsPacketCodec.ipStringToInt(it) == null }
 
@@ -138,7 +187,7 @@ object ProxyConnectionDispatcher {
         var sniffedSni: String? = null
         if (targetPort == 443 || cleanInitialHost == null) {
             val initial = try {
-                readInitialPacket(clientIn)
+                readInitialPacket({ b, off, len -> clientRead(b, off, len) }, clientAvailable)
             } catch (_: IOException) {
                 return@withContext false
             }
@@ -432,8 +481,7 @@ object ProxyConnectionDispatcher {
             }
 
             if (preReadDownBuf != null && preReadDownLen > 0) {
-                clientOut.write(preReadDownBuf, 0, preReadDownLen)
-                clientOut.flush()
+                clientWrite(preReadDownBuf, 0, preReadDownLen)
                 rxCounter.addAndGet(preReadDownLen.toLong())
                 LocalProxyServer.totalRxBytes.addAndGet(preReadDownLen.toLong())
                 if (entryId > 0L) {
@@ -441,20 +489,30 @@ object ProxyConnectionDispatcher {
                 }
             }
 
+            // TUN idle policy is owned by its TCP state machine. Cancellation closes the socket.
+            val closeOnPumpError: (() -> Unit)? = if (socketReads == null) null else sock::close
+            if (socketReads != null) sock.soTimeout = 0
             coroutineScope {
-                val up = launch {
-                    pipe(clientIn, targetOut, isRx = false, entryId = entryId, ruleId = matchedRule?.id)
+                val up = launch(socketWrites ?: EmptyCoroutineContext) {
+                    pipe(clientRead, { bytes, length ->
+                        targetOut.write(bytes, 0, length)
+                        targetOut.flush()
+                    }, isRx = false, entryId = entryId, ruleId = matchedRule?.id,
+                        onError = closeOnPumpError)
                     try { sock.shutdownOutput() } catch (_: Exception) {}
                 }
-                val down = launch {
-                    pipe(targetIn, clientOut, isRx = true, entryId = entryId, ruleId = matchedRule?.id, rxCounter = rxCounter)
+                val down = launch(socketReads ?: EmptyCoroutineContext) {
+                    pipe(targetIn::read, { bytes, length ->
+                        clientWrite(bytes, 0, length)
+                    }, isRx = true, entryId = entryId, ruleId = matchedRule?.id, rxCounter = rxCounter,
+                        onError = closeOnPumpError)
                     try { onDownstreamEof?.invoke() } catch (_: Exception) {}
                 }
-                down.join()
-                withTimeoutOrNull(1500) {
-                    up.join()
+                if (socketReads == null) {
+                    down.join()
+                    withTimeoutOrNull(1500) { up.join() }
+                    if (up.isActive) up.cancel()
                 }
-                if (up.isActive) up.cancel()
             }
 
             success = true
@@ -578,12 +636,19 @@ object ProxyConnectionDispatcher {
         return String(buf, 0, len, Charsets.US_ASCII)
     }
 
-    fun readInitialPacket(input: InputStream, cap: Int = 5 + 16384 + 2048): Pair<ByteArray, Int>? {
+    fun readInitialPacket(input: InputStream, cap: Int = 5 + 16384 + 2048): Pair<ByteArray, Int>? =
+        readInitialPacket(input::read, input::available, cap)
+
+    private inline fun readInitialPacket(
+        read: (ByteArray, Int, Int) -> Int,
+        available: () -> Int,
+        cap: Int = 5 + 16384 + 2048
+    ): Pair<ByteArray, Int>? {
         var buffer = ByteArray(4096)
         var bytesRead = 0
 
         while (bytesRead < 5) {
-            val n = input.read(buffer, bytesRead, 5 - bytesRead)
+            val n = read(buffer, bytesRead, 5 - bytesRead)
             if (n < 0) return if (bytesRead > 0) Pair(buffer, bytesRead) else null
             bytesRead += n
         }
@@ -600,14 +665,14 @@ object ProxyConnectionDispatcher {
         if (target > buffer.size) buffer = buffer.copyOf(target)
 
         while (bytesRead < target) {
-            val n = input.read(buffer, bytesRead, target - bytesRead)
+            val n = read(buffer, bytesRead, target - bytesRead)
             if (n < 0) break
             bytesRead += n
         }
 
         if (!isTlsRecord) {
-            while (input.available() > 0 && bytesRead < buffer.size) {
-                val n = input.read(buffer, bytesRead, buffer.size - bytesRead)
+            while (available() > 0 && bytesRead < buffer.size) {
+                val n = read(buffer, bytesRead, buffer.size - bytesRead)
                 if (n < 0) break
                 bytesRead += n
             }
@@ -616,13 +681,14 @@ object ProxyConnectionDispatcher {
         return Pair(buffer, bytesRead)
     }
 
-    private fun pipe(
-        input: InputStream,
-        output: OutputStream,
+    private suspend fun pipe(
+        read: suspend (ByteArray, Int, Int) -> Int,
+        write: suspend (ByteArray, Int) -> Unit,
         isRx: Boolean,
         entryId: Long,
         ruleId: String?,
-        rxCounter: AtomicLong? = null
+        rxCounter: AtomicLong? = null,
+        onError: (() -> Unit)? = null
     ) {
         val buffer = ByteArray(16384)
         var pendingBytes = 0L
@@ -643,10 +709,9 @@ object ProxyConnectionDispatcher {
 
         try {
             var n: Int
-            while (input.read(buffer).also { n = it } != -1) {
+            while (read(buffer, 0, buffer.size).also { n = it } != -1) {
                 if (n == 0) continue
-                output.write(buffer, 0, n)
-                output.flush()
+                write(buffer, n)
                 val delta = n.toLong()
                 if (isRx) {
                     rxCounter?.addAndGet(delta)
@@ -658,7 +723,11 @@ object ProxyConnectionDispatcher {
                     flushTelemetry()
                 }
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            if (onError != null) {
+                try { onError() } catch (_: IOException) {}
+                throw e
+            }
         } finally {
             flushTelemetry()
         }
