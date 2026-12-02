@@ -18,10 +18,12 @@ import java.util.concurrent.atomic.AtomicLong
  * sharing ProxyConnectionDispatcher with TunPacketEngine.
  */
 class LocalProxyServer(
-    private val port: Int = 28282,
+    private val port: Int = DEFAULT_PORT,
     private val vpnService: VpnService
 ) {
     companion object {
+        /** Loopback-only port shared with the tools screen so the address is never duplicated. */
+        const val DEFAULT_PORT = 28282
         val totalRxBytes = AtomicLong(0L)
         val totalTxBytes = AtomicLong(0L)
     }
@@ -33,29 +35,42 @@ class LocalProxyServer(
     private var isRunning = false
     @OptIn(ExperimentalCoroutinesApi::class)
     private val dispatcher = Dispatchers.IO.limitedParallelism(32)
-    private val scope = CoroutineScope(dispatcher + SupervisorJob())
+    // Recreated per start() so a stop/start cycle never reuses a cancelled scope.
+    private var scope = CoroutineScope(dispatcher + SupervisorJob())
 
     fun start() {
         if (isRunning) return
+        // Bind before returning so a stop/start cycle can never leave an orphaned listener
+        // holding 127.0.0.1:$port (which would make every later start fail with EADDRINUSE).
+        val socket = try {
+            ServerSocket().apply {
+                reuseAddress = true
+                bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), port), 256)
+            }
+        } catch (e: Exception) {
+            Log.e(tag, "Unable to bind 127.0.0.1:$port: ${e.message}")
+            return
+        }
+        serverSocket = socket
         isRunning = true
-        scope.launch {
+        val runningScope = CoroutineScope(dispatcher + SupervisorJob())
+        scope = runningScope
+        runningScope.launch {
+            Log.i(tag, "Local SOCKS5/HTTP proxy listening on 127.0.0.1:$port")
             try {
-                serverSocket = ServerSocket().apply {
-                    reuseAddress = true
-                    bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), port), 256)
-                }
-                Log.i(tag, "Local SOCKS5/HTTP proxy listening on 127.0.0.1:$port")
-
                 while (isRunning) {
-                    val clientSocket = serverSocket?.accept() ?: break
-                    scope.launch {
-                        handleClient(clientSocket)
+                    val clientSocket = try {
+                        socket.accept()
+                    } catch (e: Exception) {
+                        if (isRunning) Log.e(tag, "Proxy accept failed", e)
+                        break
                     }
+                    runningScope.launch { handleClient(clientSocket) }
                 }
-            } catch (e: Exception) {
-                if (isRunning) {
-                    Log.e(tag, "Proxy server error", e)
-                }
+            } finally {
+                try { socket.close() } catch (_: Exception) {}
+                // A listener that lost its scope (stop() raced the bind) must not look alive.
+                if (serverSocket === socket) isRunning = false
             }
         }
     }

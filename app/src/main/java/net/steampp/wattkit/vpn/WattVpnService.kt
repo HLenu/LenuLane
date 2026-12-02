@@ -217,7 +217,7 @@ class WattVpnService : VpnService() {
                 ).apply { start() }
 
                 // 5. Start local SOCKS5/HTTP CONNECT listener for auxiliary/manual tools
-                proxyServer = LocalProxyServer(port = 28282, vpnService = this).apply {
+                proxyServer = LocalProxyServer(port = LocalProxyServer.DEFAULT_PORT, vpnService = this).apply {
                     start()
                 }
 
