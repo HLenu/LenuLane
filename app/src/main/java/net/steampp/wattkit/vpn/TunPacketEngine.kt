@@ -8,23 +8,20 @@ import android.system.StructPollfd
 import android.util.Log
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.sync.Semaphore
 import net.steampp.wattkit.proxy.DoHResolver
 import net.steampp.wattkit.proxy.ProxyConnectionDispatcher
 import java.io.FileDescriptor
 import java.io.FileInputStream
-import java.io.InputStream
-import java.io.OutputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.Socket
 import java.net.SocketTimeoutException
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.LinkedBlockingQueue
+import java.security.SecureRandom
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
-import kotlin.collections.ArrayDeque
 
 /**
  * Pure-Kotlin in-process TUN packet engine (IPv4 TCP / UDP / ICMP).
@@ -44,26 +41,13 @@ class TunPacketEngine(
     companion object {
         private const val TAG = "TunPacketEngine"
         private const val MAX_PACKET_SIZE = 32768
-        private const val MAX_TCP_SEGMENT = 1360
-        private const val MAX_IN_FLIGHT_BYTES = 524_288 // 512 KB with RFC 7323 WSOPT
-        private const val MAX_UNACKED_SEGMENTS = 384
-        private const val SERVER_WS_SHIFT = 7
-        private const val RTO_BASE_MS = 250L
-        private const val MAX_RETRANSMITS = 5
-        private const val HALF_OPEN_TIMEOUT_MS = 15_000L
-        private const val FIN_WAIT_TIMEOUT_MS = 15_000L
-        private const val IDLE_TIMEOUT_MS = 120_000L
-        private const val CLIENT_QUEUE_CAPACITY = 512
+        private const val MAX_TCP_RELAYS = 128
+        private const val MAX_HALF_OPEN_TCP = 512
+        private const val MAX_TCP_TIME_WAIT = 4096
         private const val MAX_UDP_SESSIONS = 256
-        private val EOF_SENTINEL = ByteArray(0)
     }
 
-    private data class TcpKey(
-        val srcIp: Int,
-        val srcPort: Int,
-        val dstIp: Int,
-        val dstPort: Int
-    )
+    private fun tcpNow(): Long = TimeUnit.NANOSECONDS.toMillis(System.nanoTime())
 
     private data class UdpKey(
         val srcIp: Int,
@@ -82,12 +66,21 @@ class TunPacketEngine(
     private val maintenanceScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
     @OptIn(ExperimentalCoroutinesApi::class)
     private val dnsScope = CoroutineScope(Dispatchers.IO.limitedParallelism(16) + SupervisorJob())
+    private val tcpScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    // Each admitted relay can block in one upstream socket read and one socket write.
+    // They run on separate IO views so idle reads cannot starve uploads or new connects.
     @OptIn(ExperimentalCoroutinesApi::class)
-    private val tcpScope = CoroutineScope(Dispatchers.IO.limitedParallelism(64) + SupervisorJob())
+    private val tcpSocketReads = Dispatchers.IO.limitedParallelism(MAX_TCP_RELAYS)
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val tcpSocketWrites = Dispatchers.IO.limitedParallelism(MAX_TCP_RELAYS)
     @OptIn(ExperimentalCoroutinesApi::class)
     private val udpScope = CoroutineScope(Dispatchers.IO.limitedParallelism(32) + SupervisorJob())
 
-    private val tcpSessions = ConcurrentHashMap<TcpKey, TunTcpSession>()
+    private val tcpSessions = ConcurrentHashMap<TunTcpKey, TunTcpSession>()
+    private val tcpTimeWait = LinkedHashMap<TunTcpKey, TunTcpTimeWait>()
+    private val tcpHalfOpen = Semaphore(MAX_HALF_OPEN_TCP)
+    private val tcpRelays = Semaphore(MAX_TCP_RELAYS)
+    private val tcpInitialSeq = SecureRandom()
     private val udpSessions = ConcurrentHashMap<UdpKey, UdpNatSession>()
     private var readerThread: Thread? = null
     private var wakePipeRead: FileDescriptor? = null
@@ -112,14 +105,17 @@ class TunPacketEngine(
             while (running) {
                 delay(250)
                 if (!running) break
-                val now = System.currentTimeMillis()
+                val now = tcpNow()
                 for (session in tcpSessions.values) {
-                    session.onMaintenanceTick(now)
+                    session.tick(now)
                 }
                 tickCount++
                 if (tickCount >= 60) {
                     tickCount = 0
-                    val cutoff = now - 45_000L
+                    synchronized(tcpTimeWait) {
+                        tcpTimeWait.values.removeAll { it.expiresAt <= now }
+                    }
+                    val cutoff = System.currentTimeMillis() - 45_000L
                     val iterator = udpSessions.entries.iterator()
                     while (iterator.hasNext()) {
                         val entry = iterator.next()
@@ -238,8 +234,8 @@ class TunPacketEngine(
             thread?.join(200)
         } catch (_: InterruptedException) {}
 
-        tcpSessions.values.forEach { it.forceClose() }
-        tcpSessions.clear()
+        tcpSessions.values.forEach { it.close() }
+        synchronized(tcpTimeWait) { tcpTimeWait.clear() }
 
         udpSessions.values.forEach { it.close() }
         udpSessions.clear()
@@ -278,7 +274,8 @@ class TunPacketEngine(
         val ihl = (pkt[0].toInt() and 0x0F) * 4
         if (ihl < 20 || readLen < ihl) return
 
-        val totalLen = PacketChecksum.readUInt16(pkt, 2).coerceAtMost(readLen)
+        val ipTotalLen = PacketChecksum.readUInt16(pkt, 2)
+        val totalLen = ipTotalLen.coerceAtMost(readLen)
         val protocol = pkt[9].toInt() and 0xFF
         val srcIp = PacketChecksum.readInt32(pkt, 12)
         val dstIp = PacketChecksum.readInt32(pkt, 16)
@@ -336,7 +333,9 @@ class TunPacketEngine(
             }
 
             PacketChecksum.PROTO_TCP -> {
-                if (totalLen < ihl + 20) return
+                if (totalLen < ihl + 20 || totalLen != ipTotalLen) return
+                // This TCP path accepts complete IPv4 datagrams, not individual IP fragments.
+                if (PacketChecksum.readUInt16(pkt, 6) and 0x3fff != 0) return
                 val srcPort = PacketChecksum.readUInt16(pkt, ihl)
                 val dstPort = PacketChecksum.readUInt16(pkt, ihl + 2)
                 val seqNum = PacketChecksum.readUInt32(pkt, ihl + 4)
@@ -348,56 +347,106 @@ class TunPacketEngine(
                 val payloadOffset = ihl + dataOffset
                 val payloadLen = totalLen - payloadOffset
 
-                val key = TcpKey(srcIp, srcPort, dstIp, dstPort)
-                val existing = tcpSessions[key]
-                val isBareSyn = (flags and PacketChecksum.TCP_SYN) != 0 && (flags and PacketChecksum.TCP_ACK) == 0
-
-                if (existing != null) {
-                    if (isBareSyn) {
-                        if (existing.canBeReplacedByNewSyn(seqNum)) {
-                            existing.forceClose()
-                            val clientWsShift = PacketChecksum.parseTcpWindowScale(pkt, ihl, dataOffset)
-                            val replacement = TunTcpSession(key, seqNum, window, clientWsShift)
-                            val race = tcpSessions.putIfAbsent(key, replacement)
-                            if (race == null) {
-                                replacement.start()
-                            } else {
-                                race.handleSynRetransmit(seqNum)
-                            }
-                        } else {
-                            existing.handleSynRetransmit(seqNum)
-                        }
-                    } else {
-                        existing.handleInbound(pkt, payloadOffset, payloadLen, seqNum, ackNum, flags, window)
-                    }
+                val key = TunTcpKey(srcIp, srcPort, dstIp, dstPort)
+                val session = tcpSessions[key]
+                if (session != null) {
+                    session.receive(pkt, payloadOffset, payloadLen, seqNum, ackNum, flags, window)
                     return
                 }
 
-                if (isBareSyn) {
-                    val clientWsShift = PacketChecksum.parseTcpWindowScale(pkt, ihl, dataOffset)
-                    val session = TunTcpSession(key, seqNum, window, clientWsShift)
-                    val race = tcpSessions.putIfAbsent(key, session)
-                    if (race == null) {
-                        session.start()
-                    } else {
-                        race.handleSynRetransmit(seqNum)
+                val now = tcpNow()
+                synchronized(tcpTimeWait) {
+                    val waiting = tcpTimeWait[key]
+                    if (waiting != null && waiting.expiresAt > now) {
+                        waiting.receive(seqNum, flags, payloadLen, now)?.let(::writeTunPacket)
+                        return
                     }
-                } else if ((flags and PacketChecksum.TCP_RST) == 0) {
-                    // Reject stray ACK/FIN for unknown session cleanly with RST
-                    val finBit = if ((flags and PacketChecksum.TCP_FIN) != 0) 1L else 0L
-                    val rstAck = (seqNum + payloadLen + finBit) and 0xFFFFFFFFL
-                    val rst = PacketChecksum.buildIpv4TcpPacket(
-                        srcIp = key.dstIp,
-                        srcPort = key.dstPort,
-                        dstIp = key.srcIp,
-                        dstPort = key.srcPort,
-                        seqNum = ackNum,
-                        ackNum = rstAck,
-                        tcpFlags = PacketChecksum.TCP_RST or PacketChecksum.TCP_ACK
-                    )
-                    writeTunPacket(rst)
+                    if (waiting != null) tcpTimeWait.remove(key)
+                }
+
+                val hasReset = flags and PacketChecksum.TCP_RST != 0
+                val isSyn = flags and PacketChecksum.TCP_SYN != 0 &&
+                    flags and (PacketChecksum.TCP_ACK or PacketChecksum.TCP_FIN or PacketChecksum.TCP_RST) == 0
+                if (isSyn) {
+                    if (!running || !tcpHalfOpen.tryAcquire()) return
+                    val shift = PacketChecksum.parseTcpWindowScale(pkt, ihl, dataOffset)
+                    val mss = PacketChecksum.parseTcpMss(pkt, ihl, dataOffset).coerceAtMost(TunTcpSession.MSS)
+                    startTcpSession(key, seqNum, window, shift, mss)
+                } else if (!hasReset) {
+                    writeTunPacket(key.reset(seqNum, ackNum, flags, payloadLen))
                 }
             }
+        }
+    }
+
+    // Session callbacks are serialized by the session lock. Only the reader admits new SYNs.
+    private fun startTcpSession(key: TunTcpKey, seq: Long, window: Int, shift: Int?, mss: Int) {
+        var halfOpen = true
+        var relayJob: Job? = null
+        var relayOwners: AtomicInteger? = null
+        fakeIpPool.acquire(key.dstIp)
+        val session = TunTcpSession(
+            key, seq, tcpInitialSeq.nextInt().toLong() and 0xffffffffL, window, shift, mss,
+            clock = ::tcpNow,
+            emit = ::writeTunPacket,
+            onEstablished = { established ->
+                halfOpen = false
+                tcpHalfOpen.release()
+                if (running && tcpRelays.tryAcquire()) {
+                    // Keep the slot until TCP has closed and socket I/O has unwound.
+                    val owners = AtomicInteger(2)
+                    relayOwners = owners
+                    val job = tcpScope.launch(start = CoroutineStart.LAZY) {
+                        val ok = ProxyConnectionDispatcher.relayTunConnection(
+                            client = established,
+                            initialHost = fakeIpPool.lookupDomain(key.dstIp),
+                            fallbackIp = DnsPacketCodec.ipIntToString(key.dstIp),
+                            targetPort = key.dstPort,
+                            vpnProtect = protectTcp,
+                            socketReads = tcpSocketReads,
+                            socketWrites = tcpSocketWrites
+                        )
+                        if (ok) established.relayFinished() else established.abort()
+                    }
+                    relayJob = job
+                    job.invokeOnCompletion { failure ->
+                        releaseTcpRelay(key, owners)
+                        if (failure != null) established.abort()
+                    }
+                    job.start()
+                } else {
+                    false
+                }
+            },
+            onClosed = { closed, timeWait ->
+                if (halfOpen) tcpHalfOpen.release()
+                val owners = relayOwners
+                if (owners == null) fakeIpPool.release(key.dstIp) else releaseTcpRelay(key, owners)
+                if (timeWait == null) {
+                    relayJob?.cancel()
+                } else {
+                    synchronized(tcpTimeWait) {
+                        if (running) {
+                            if (tcpTimeWait.size >= MAX_TCP_TIME_WAIT) {
+                                val oldest = tcpTimeWait.keys.iterator()
+                                oldest.next()
+                                oldest.remove()
+                            }
+                            tcpTimeWait[key] = timeWait
+                        }
+                    }
+                }
+                tcpSessions.remove(key, closed)
+            }
+        )
+        tcpSessions[key] = session
+        if (running) session.start() else session.close()
+    }
+
+    private fun releaseTcpRelay(key: TunTcpKey, owners: AtomicInteger) {
+        if (owners.decrementAndGet() == 0) {
+            fakeIpPool.release(key.dstIp)
+            tcpRelays.release()
         }
     }
 
@@ -490,591 +539,5 @@ class TunPacketEngine(
             receiveJob?.cancel()
             try { socket?.close() } catch (_: Exception) {}
         }
-    }
-
-    private data class SentSegment(
-        val endSeq: Long,
-        val packet: ByteArray,
-        var sentAtMs: Long,
-        var retransmitCount: Int = 0
-    )
-
-    private inner class TunTcpSession(
-        private val key: TcpKey,
-        private val initialClientSynSeq: Long,
-        initialRawWindow: Int,
-        clientWsShift: Int?
-    ) {
-        private val stateLock = Object()
-        private val createdAtMs = System.currentTimeMillis()
-        @Volatile
-        private var lastActivityMs = createdAtMs
-
-        private val windowScalingActive = clientWsShift != null
-        private val clientShift = clientWsShift ?: 0
-        private val synAckOptions = if (windowScalingActive) {
-            PacketChecksum.SYN_ACK_MSS_WS_OPTION
-        } else {
-            PacketChecksum.SYN_ACK_MSS_ONLY_OPTION
-        }
-
-        private var clientNextSeq: Long = (initialClientSynSeq + 1L) and 0xFFFFFFFFL
-        private val initialServerSeq: Long =
-            ((System.nanoTime() xor (key.srcPort.toLong() shl 16) xor key.dstPort.toLong()) and 0x7FFFFFFFL)
-                .coerceAtLeast(1000L)
-        private var serverNextSeq: Long = (initialServerSeq + 1L) and 0xFFFFFFFFL
-        private var lastAckFromClient: Long = initialServerSeq
-        private var effectiveClientWindow: Int = initialRawWindow.coerceIn(1, 65535)
-        private var hasReceivedAck = false
-        private var dupAckCount = 0
-        private var finFromClientReceived = false
-        private var serverFinSent = false
-
-        private val unackedSegments = ArrayDeque<SentSegment>(64)
-        private val oooSegments = HashMap<Long, ByteArray>(16)
-
-        @Volatile
-        private var closed = false
-        @Volatile
-        private var eofPending = false
-        @Volatile
-        private var zeroWindowAdvertised = false
-        private val fakeIpHeld = AtomicBoolean(false)
-
-        private val clientQueue = LinkedBlockingQueue<ByteArray>(CLIENT_QUEUE_CAPACITY)
-        private val clientQueuedBytes = AtomicInteger(0)
-        private var relayJob: Job? = null
-
-        private fun releaseFakeIpOnce() {
-            if (fakeIpHeld.compareAndSet(true, false)) {
-                fakeIpPool.release(key.dstIp)
-            }
-        }
-
-        private fun enqueueClientDataLocked(chunk: ByteArray): Boolean {
-            if (!clientQueue.offer(chunk)) return false
-            clientQueuedBytes.addAndGet(chunk.size)
-            return true
-        }
-
-        private fun signalClientEof() {
-            eofPending = true
-            clientQueue.offer(EOF_SENTINEL)
-        }
-
-        fun canBeReplacedByNewSyn(seqNum: Long): Boolean = synchronized(stateLock) {
-            seqNum != initialClientSynSeq && (closed || finFromClientReceived || serverFinSent)
-        }
-
-        private fun advertisedReceiveWindow(): Int {
-            val freeBytes = (MAX_IN_FLIGHT_BYTES - clientQueuedBytes.get()).coerceAtLeast(0)
-            return if (windowScalingActive) {
-                (freeBytes ushr SERVER_WS_SHIFT).coerceIn(0, 65535)
-            } else {
-                freeBytes.coerceIn(0, 65535)
-            }
-        }
-
-        private fun maybeSendWindowUpdateAck() {
-            if (!zeroWindowAdvertised) return
-            val freeBytes = MAX_IN_FLIGHT_BYTES - clientQueuedBytes.get()
-            if (freeBytes < MAX_TCP_SEGMENT * 8) return
-            val seqSnap: Long
-            val ackSnap: Long
-            val win: Int
-            synchronized(stateLock) {
-                if (closed || !zeroWindowAdvertised) return
-                win = advertisedReceiveWindow()
-                if (win <= 0) return
-                zeroWindowAdvertised = false
-                seqSnap = serverNextSeq
-                ackSnap = clientNextSeq
-            }
-            val ackPkt = PacketChecksum.buildIpv4TcpPacket(
-                srcIp = key.dstIp,
-                srcPort = key.dstPort,
-                dstIp = key.srcIp,
-                dstPort = key.srcPort,
-                seqNum = seqSnap,
-                ackNum = ackSnap,
-                tcpFlags = PacketChecksum.TCP_ACK,
-                windowSize = win
-            )
-            writeTunPacket(ackPkt)
-        }
-
-        private val queueInput = object : InputStream() {
-            private var curBuf: ByteArray? = null
-            private var curPos: Int = 0
-            private var eof = false
-
-            override fun read(): Int {
-                val one = ByteArray(1)
-                val n = read(one, 0, 1)
-                return if (n < 0) -1 else (one[0].toInt() and 0xFF)
-            }
-
-            override fun read(b: ByteArray, off: Int, len: Int): Int {
-                if (len <= 0) return 0
-                if (eof) return -1
-
-                while (true) {
-                    val cur = curBuf
-                    if (cur != null && curPos < cur.size) {
-                        val avail = cur.size - curPos
-                        val copyLen = minOf(len, avail)
-                        System.arraycopy(cur, curPos, b, off, copyLen)
-                        curPos += copyLen
-                        if (curPos >= cur.size) {
-                            curBuf = null
-                            curPos = 0
-                        }
-                        return copyLen
-                    }
-                    if ((closed || eofPending) && clientQueue.isEmpty()) {
-                        eof = true
-                        return -1
-                    }
-                    val next = try {
-                        clientQueue.poll(30_000L, TimeUnit.MILLISECONDS)
-                    } catch (_: InterruptedException) {
-                        eof = true
-                        return -1
-                    } ?: run {
-                        if (closed || eofPending) {
-                            eof = true
-                            return -1
-                        }
-                        throw SocketTimeoutException("TUN client stream idle timeout")
-                    }
-
-                    if (next === EOF_SENTINEL || next.isEmpty()) {
-                        eof = true
-                        return -1
-                    }
-                    clientQueuedBytes.addAndGet(-next.size)
-                    maybeSendWindowUpdateAck()
-                    curBuf = next
-                    curPos = 0
-                }
-            }
-
-            override fun available(): Int {
-                val cur = curBuf
-                return if (cur != null) (cur.size - curPos) else (clientQueue.peek()?.size ?: 0)
-            }
-        }
-
-        private val tunOutput = object : OutputStream() {
-            override fun write(b: Int) {
-                write(byteArrayOf(b.toByte()), 0, 1)
-            }
-
-            override fun write(b: ByteArray, off: Int, len: Int) {
-                if (len <= 0 || closed) return
-                var cursor = off
-                val end = off + len
-                while (cursor < end && !closed) {
-                    val segLen = minOf(MAX_TCP_SEGMENT, end - cursor)
-                    sendDownstreamSegment(b, cursor, segLen)
-                    cursor += segLen
-                }
-            }
-
-            override fun close() {
-                sendFinOnce()
-            }
-        }
-
-        fun start() {
-            val synAck = PacketChecksum.buildIpv4TcpPacket(
-                srcIp = key.dstIp,
-                srcPort = key.dstPort,
-                dstIp = key.srcIp,
-                dstPort = key.srcPort,
-                seqNum = initialServerSeq,
-                ackNum = clientNextSeq,
-                tcpFlags = PacketChecksum.TCP_SYN or PacketChecksum.TCP_ACK,
-                windowSize = 65535,
-                options = synAckOptions
-            )
-            writeTunPacket(synAck)
-
-            val initialHost = fakeIpPool.lookupDomain(key.dstIp)
-            val fallbackIp = DnsPacketCodec.ipIntToString(key.dstIp)
-            if (fakeIpHeld.compareAndSet(false, true)) {
-                fakeIpPool.acquire(key.dstIp)
-            }
-
-            relayJob = tcpScope.launch {
-                var ok = false
-                try {
-                    ok = ProxyConnectionDispatcher.relayConnection(
-                        clientIn = queueInput,
-                        clientOut = tunOutput,
-                        initialHost = initialHost,
-                        fallbackIp = fallbackIp,
-                        targetPort = key.dstPort,
-                        vpnProtect = protectTcp,
-                        onDownstreamEof = { sendFinOnce() }
-                    )
-                } finally {
-                    if (!ok && !serverFinSent && !closed) {
-                        sendRstOnce()
-                    } else if (ok && !closed) {
-                        sendFinOnce()
-                    }
-                    closed = true
-                    signalClientEof()
-                    tcpSessions.remove(key, this@TunTcpSession)
-                    releaseFakeIpOnce()
-                }
-            }
-            if (!tcpScope.isActive) {
-                releaseFakeIpOnce()
-            }
-        }
-
-        fun handleSynRetransmit(seqNum: Long) {
-            val synAck: ByteArray?
-            synchronized(stateLock) {
-                if (seqNum != initialClientSynSeq || closed) return
-                lastActivityMs = System.currentTimeMillis()
-                synAck = PacketChecksum.buildIpv4TcpPacket(
-                    srcIp = key.dstIp,
-                    srcPort = key.dstPort,
-                    dstIp = key.srcIp,
-                    dstPort = key.srcPort,
-                    seqNum = initialServerSeq,
-                    ackNum = clientNextSeq,
-                    tcpFlags = PacketChecksum.TCP_SYN or PacketChecksum.TCP_ACK,
-                    windowSize = 65535,
-                    options = synAckOptions
-                )
-            }
-            if (synAck != null) {
-                writeTunPacket(synAck)
-            }
-        }
-
-        fun onMaintenanceTick(now: Long) {
-            var retransmitPkt: ByteArray? = null
-            var shouldCloseZombie = false
-
-            synchronized(stateLock) {
-                if (closed) return
-
-                // Reclaim half-open, FIN-stalled, or long-idle sessions
-                val idleMs = now - lastActivityMs
-                if ((!hasReceivedAck && (now - createdAtMs) > HALF_OPEN_TIMEOUT_MS) ||
-                    ((finFromClientReceived || serverFinSent) && idleMs > FIN_WAIT_TIMEOUT_MS) ||
-                    (idleMs > IDLE_TIMEOUT_MS)
-                ) {
-                    shouldCloseZombie = true
-                } else if (unackedSegments.isNotEmpty()) {
-                    val head = unackedSegments.first()
-                    val rto = (RTO_BASE_MS shl head.retransmitCount.coerceAtMost(3)).coerceAtMost(2000L)
-                    if (now - head.sentAtMs >= rto) {
-                        if (head.retransmitCount >= MAX_RETRANSMITS) {
-                            shouldCloseZombie = true
-                        } else {
-                            head.retransmitCount++
-                            head.sentAtMs = now
-                            retransmitPkt = head.packet
-                        }
-                    }
-                }
-            }
-
-            if (shouldCloseZombie) {
-                forceClose()
-                return
-            }
-            retransmitPkt?.let { writeTunPacket(it) }
-        }
-
-        fun handleInbound(
-            pkt: ByteArray,
-            payloadOffset: Int,
-            payloadLen: Int,
-            seqNum: Long,
-            ackNum: Long,
-            flags: Int,
-            rawWindow: Int
-        ) {
-            if ((flags and PacketChecksum.TCP_RST) != 0) {
-                forceClose()
-                return
-            }
-
-            val now = System.currentTimeMillis()
-            val ackSeqSnapshot: Long
-            val ackClientSeqSnapshot: Long
-            var sendAck = false
-            var fastRetransmitPkt: ByteArray? = null
-
-            synchronized(stateLock) {
-                if (closed) return
-                lastActivityMs = now
-
-                val scaledWindow = if (windowScalingActive) {
-                    (rawWindow shl clientShift).coerceIn(0, MAX_IN_FLIGHT_BYTES)
-                } else {
-                    rawWindow.coerceIn(0, 65535)
-                }
-
-                if ((flags and PacketChecksum.TCP_ACK) != 0) {
-                    hasReceivedAck = true
-                    effectiveClientWindow = scaledWindow
-                    if (seqDiff(ackNum, lastAckFromClient) > 0 && seqDiff(ackNum, serverNextSeq) <= 0) {
-                        lastAckFromClient = ackNum
-                        dupAckCount = 0
-                        while (unackedSegments.isNotEmpty()) {
-                            val head = unackedSegments.first()
-                            if (seqDiff(ackNum, head.endSeq) >= 0) {
-                                unackedSegments.removeFirst()
-                            } else {
-                                break
-                            }
-                        }
-                        stateLock.notifyAll()
-                    } else if (ackNum == lastAckFromClient && payloadLen == 0 &&
-                        (flags and (PacketChecksum.TCP_SYN or PacketChecksum.TCP_FIN or PacketChecksum.TCP_RST)) == 0 &&
-                        seqDiff(serverNextSeq, lastAckFromClient) > 0
-                    ) {
-                        dupAckCount++
-                        if (dupAckCount == 3 && unackedSegments.isNotEmpty()) {
-                            val head = unackedSegments.first()
-                            head.sentAtMs = now
-                            fastRetransmitPkt = head.packet
-                        }
-                    }
-                } else {
-                    effectiveClientWindow = scaledWindow
-                }
-
-                if (payloadLen > 0) {
-                    val diff = seqDiff(seqNum, clientNextSeq)
-                    if (diff == 0) {
-                        val chunk = pkt.copyOfRange(payloadOffset, payloadOffset + payloadLen)
-                        if (enqueueClientDataLocked(chunk)) {
-                            clientNextSeq = (clientNextSeq + payloadLen) and 0xFFFFFFFFL
-                            while (oooSegments.isNotEmpty()) {
-                                val buffered = oooSegments[clientNextSeq] ?: break
-                                if (!enqueueClientDataLocked(buffered)) break
-                                oooSegments.remove(clientNextSeq)
-                                clientNextSeq = (clientNextSeq + buffered.size) and 0xFFFFFFFFL
-                            }
-                        }
-                        sendAck = true
-                    } else if (diff < 0 && diff + payloadLen > 0) {
-                        val skip = -diff
-                        val sliceStart = payloadOffset + skip
-                        val chunk = pkt.copyOfRange(sliceStart, payloadOffset + payloadLen)
-                        if (enqueueClientDataLocked(chunk)) {
-                            clientNextSeq = (clientNextSeq + (payloadLen - skip)) and 0xFFFFFFFFL
-                            while (oooSegments.isNotEmpty()) {
-                                val buffered = oooSegments[clientNextSeq] ?: break
-                                if (!enqueueClientDataLocked(buffered)) break
-                                oooSegments.remove(clientNextSeq)
-                                clientNextSeq = (clientNextSeq + buffered.size) and 0xFFFFFFFFL
-                            }
-                        }
-                        sendAck = true
-                    } else if (diff > 0) {
-                        if (oooSegments.size < 32 && !oooSegments.containsKey(seqNum)) {
-                            oooSegments[seqNum] = pkt.copyOfRange(payloadOffset, payloadOffset + payloadLen)
-                        }
-                        sendAck = true
-                    } else {
-                        sendAck = true
-                    }
-                }
-
-                if ((flags and PacketChecksum.TCP_FIN) != 0 && !finFromClientReceived) {
-                    val finSeq = (seqNum + payloadLen) and 0xFFFFFFFFL
-                    if (seqDiff(finSeq, clientNextSeq) == 0) {
-                        clientNextSeq = (clientNextSeq + 1L) and 0xFFFFFFFFL
-                        finFromClientReceived = true
-                        signalClientEof()
-                        sendAck = true
-                    }
-                }
-
-                ackSeqSnapshot = serverNextSeq
-                ackClientSeqSnapshot = clientNextSeq
-            }
-
-            fastRetransmitPkt?.let { writeTunPacket(it) }
-
-            if (sendAck) {
-                val ackWin = advertisedReceiveWindow()
-                if (ackWin == 0) {
-                    zeroWindowAdvertised = true
-                }
-                val ackPkt = PacketChecksum.buildIpv4TcpPacket(
-                    srcIp = key.dstIp,
-                    srcPort = key.dstPort,
-                    dstIp = key.srcIp,
-                    dstPort = key.srcPort,
-                    seqNum = ackSeqSnapshot,
-                    ackNum = ackClientSeqSnapshot,
-                    tcpFlags = PacketChecksum.TCP_ACK,
-                    windowSize = ackWin
-                )
-                writeTunPacket(ackPkt)
-            }
-        }
-
-        private fun sendDownstreamSegment(buf: ByteArray, offset: Int, length: Int) {
-            var tcpPkt: ByteArray? = null
-            val winSize = advertisedReceiveWindow()
-
-            val waitStartMs = System.currentTimeMillis()
-            var lastZeroWinProbeMs = waitStartMs
-            while (true) {
-                var zeroWinProbePkt: ByteArray? = null
-                var shouldForceClose = false
-                synchronized(stateLock) {
-                    if (closed || serverFinSent) return
-                    val maxInFlight = if (hasReceivedAck) {
-                        effectiveClientWindow.coerceAtMost(MAX_IN_FLIGHT_BYTES)
-                    } else {
-                        65535
-                    }
-                    val inFlight = seqDiff(serverNextSeq, lastAckFromClient)
-                    if (maxInFlight > 0 && inFlight < maxInFlight && unackedSegments.size < MAX_UNACKED_SEGMENTS) {
-                        val now = System.currentTimeMillis()
-                        lastActivityMs = now
-                        val segSeq = serverNextSeq
-                        val ackSnap = clientNextSeq
-                        val endSeq = (segSeq + length) and 0xFFFFFFFFL
-                        serverNextSeq = endSeq
-                        val built = PacketChecksum.buildIpv4TcpPacket(
-                            srcIp = key.dstIp,
-                            srcPort = key.dstPort,
-                            dstIp = key.srcIp,
-                            dstPort = key.srcPort,
-                            seqNum = segSeq,
-                            ackNum = ackSnap,
-                            tcpFlags = PacketChecksum.TCP_PSH or PacketChecksum.TCP_ACK,
-                            windowSize = winSize,
-                            payload = buf,
-                            payloadOffset = offset,
-                            payloadLen = length
-                        )
-                        unackedSegments.addLast(SentSegment(endSeq, built, now))
-                        tcpPkt = built
-                    } else {
-                        val now = System.currentTimeMillis()
-                        if (now - waitStartMs >= IDLE_TIMEOUT_MS) {
-                            shouldForceClose = true
-                        } else if (maxInFlight == 0 && now - lastZeroWinProbeMs >= 500L) {
-                            // RFC 793 zero-window probe: pure ACK with seq = serverNextSeq - 1 triggers
-                            // an immediate window-update ACK from the peer without mutating sequence state
-                            // or interfering with onMaintenanceTick() RTO backoff / MAX_RETRANSMITS.
-                            lastZeroWinProbeMs = now
-                            zeroWinProbePkt = PacketChecksum.buildIpv4TcpPacket(
-                                srcIp = key.dstIp,
-                                srcPort = key.dstPort,
-                                dstIp = key.srcIp,
-                                dstPort = key.srcPort,
-                                seqNum = (serverNextSeq - 1L) and 0xFFFFFFFFL,
-                                ackNum = clientNextSeq,
-                                tcpFlags = PacketChecksum.TCP_ACK,
-                                windowSize = winSize
-                            )
-                        } else {
-                            try {
-                                stateLock.wait(50L)
-                            } catch (_: InterruptedException) {
-                                return
-                            }
-                        }
-                    }
-                }
-                if (shouldForceClose) {
-                    forceClose()
-                    return
-                }
-                if (tcpPkt != null) break
-                zeroWinProbePkt?.let { probe ->
-                    writeTunPacket(probe)
-                    synchronized(stateLock) {
-                        if (closed) return
-                        try {
-                            stateLock.wait(50L)
-                        } catch (_: InterruptedException) {
-                            return
-                        }
-                    }
-                }
-            }
-
-            tcpPkt?.let { writeTunPacket(it) }
-        }
-
-        private fun sendFinOnce() {
-            val finPkt: ByteArray
-            synchronized(stateLock) {
-                if (serverFinSent || closed) return
-                serverFinSent = true
-                val now = System.currentTimeMillis()
-                lastActivityMs = now
-                val finSeq = serverNextSeq
-                val endSeq = (finSeq + 1L) and 0xFFFFFFFFL
-                serverNextSeq = endSeq
-                finPkt = PacketChecksum.buildIpv4TcpPacket(
-                    srcIp = key.dstIp,
-                    srcPort = key.dstPort,
-                    dstIp = key.srcIp,
-                    dstPort = key.srcPort,
-                    seqNum = finSeq,
-                    ackNum = clientNextSeq,
-                    tcpFlags = PacketChecksum.TCP_FIN or PacketChecksum.TCP_ACK,
-                    windowSize = advertisedReceiveWindow()
-                )
-                unackedSegments.addLast(SentSegment(endSeq, finPkt, now))
-            }
-            writeTunPacket(finPkt)
-        }
-
-        private fun sendRstOnce() {
-            val seqSnap: Long
-            val ackSnap: Long
-            synchronized(stateLock) {
-                if (closed) return
-                closed = true
-                seqSnap = serverNextSeq
-                ackSnap = clientNextSeq
-                stateLock.notifyAll()
-            }
-            val rstPkt = PacketChecksum.buildIpv4TcpPacket(
-                srcIp = key.dstIp,
-                srcPort = key.dstPort,
-                dstIp = key.srcIp,
-                dstPort = key.srcPort,
-                seqNum = seqSnap,
-                ackNum = ackSnap,
-                tcpFlags = PacketChecksum.TCP_RST or PacketChecksum.TCP_ACK,
-                windowSize = 0
-            )
-            writeTunPacket(rstPkt)
-        }
-
-        fun forceClose() {
-            synchronized(stateLock) {
-                closed = true
-                unackedSegments.clear()
-                oooSegments.clear()
-                stateLock.notifyAll()
-            }
-            signalClientEof()
-            relayJob?.cancel()
-            tcpSessions.remove(key, this)
-            releaseFakeIpOnce()
-        }
-
-        private fun seqDiff(a: Long, b: Long): Int = a.toInt() - b.toInt()
     }
 }
