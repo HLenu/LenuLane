@@ -34,6 +34,7 @@ object DnsPollutionRadar {
     private const val MAX_TRACKED_HOSTS = 128
     private const val MAX_VISIBLE_ALERTS = 3
     private const val SAMPLE_COOLDOWN_MS = 30_000L
+    private const val PRUNE_INTERVAL_MS = 15_000L
     private const val OBSERVATION_RETENTION_MS = 2 * 60 * 60 * 1000L
     private const val DISMISS_DURATION_MS = 6 * 60 * 60 * 1000L
     private const val SINKHOLE_THRESHOLD = 2
@@ -46,6 +47,7 @@ object DnsPollutionRadar {
     private fun elapsedMillis() = (System.nanoTime() - startedAtNanos) / 1_000_000L
     private val observations = LinkedHashMap<String, Observation>()
     private val dismissedUntil = LinkedHashMap<String, Long>()
+    private var lastPruneMs = 0L
 
     private val _alerts = MutableStateFlow<List<DnsPollutionAlert>>(emptyList())
     val alerts = _alerts.asStateFlow()
@@ -60,7 +62,7 @@ object DnsPollutionRadar {
         if (!isMonitorableDnsHost(host) || isCoveredByConfiguredRule(host)) return
         val assessment = assessDnsAnomaly(upstreamIps, cachedIps)
         synchronized(lock) {
-            pruneLocked(now)
+            pruneIfDueLocked(now)
             if ((dismissedUntil[host] ?: 0L) > now) return
             if (assessment == null) {
                 observations.remove(host)
@@ -109,7 +111,7 @@ object DnsPollutionRadar {
         val host = hostname.lowercase().trim().trimEnd('.')
         synchronized(lock) {
             val now = elapsedMillis()
-            pruneLocked(now)
+            pruneIfDueLocked(now)
             if (observations.remove(host) == null) return
             if (dismissedUntil.size >= MAX_TRACKED_HOSTS) {
                 dismissedUntil.remove(dismissedUntil.keys.first())
@@ -133,6 +135,17 @@ object DnsPollutionRadar {
 
     private fun isCoveredByConfiguredRule(host: String): Boolean =
         RuleManager.findMatchingRule(host) != null
+
+    /**
+     * Retention and dismissals are time-based, so pruning on every DNS response would walk the
+     * whole table (and re-run rule matching per entry) on the DNS hot path. Once per
+     * [PRUNE_INTERVAL_MS] is enough for both.
+     */
+    private fun pruneIfDueLocked(now: Long) {
+        if (now - lastPruneMs < PRUNE_INTERVAL_MS) return
+        lastPruneMs = now
+        pruneLocked(now)
+    }
 
     private fun pruneLocked(now: Long) {
         observations.entries.removeIf {
