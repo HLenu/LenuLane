@@ -65,6 +65,7 @@ fun SettingsScreen(
     var inlineNoticeIsError by remember { mutableStateOf(false) }
 
     val recentConnections by TrafficTelemetry.recentConnections.collectAsStateWithLifecycle()
+    val isVpnRunning by WattVpnService.isRunning.collectAsStateWithLifecycle()
     val requestedDiagnosticHost by NetworkDiagnostics.requestedDiagnosticHost.collectAsStateWithLifecycle()
     val pendingDiagnosisPrefill by UiIntents.pendingDiagnosisPrefill.collectAsStateWithLifecycle()
     val targets = remember { NetworkDiagnostics.defaultTargets }
@@ -624,7 +625,41 @@ fun SettingsScreen(
             Spacer(modifier = Modifier.height(16.dp))
         }
 
-        // Section 5: Hosts Tools
+        // Section 5: Loopback proxy advertised by the README but otherwise undiscoverable
+        item {
+            CupertinoSection(
+                title = "本地代理",
+                footer = "开启加速后，浏览器、终端或 adb 可把代理指向该地址；未开启加速时端口不监听。"
+            ) {
+                CupertinoCell(
+                    title = "SOCKS5 / HTTP CONNECT",
+                    subtitle = "127.0.0.1:${LocalProxyServer.DEFAULT_PORT} · " +
+                        if (isVpnRunning) "正在监听" else "需先开启加速",
+                    icon = Icons.Default.Router,
+                    iconBackgroundColor = CupertinoColors.systemIndigo,
+                    showDivider = false,
+                    onClick = {
+                        val address = "127.0.0.1:${LocalProxyServer.DEFAULT_PORT}"
+                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        clipboard.setPrimaryClip(ClipData.newPlainText("LenuLane Proxy", address))
+                        showNotice(
+                            if (isVpnRunning) "代理地址已复制：$address" else "地址已复制，开启加速后才会监听"
+                        )
+                    },
+                    trailingContent = {
+                        Text(
+                            text = "复制",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = CupertinoColors.systemBlue
+                        )
+                    }
+                )
+            }
+            Spacer(modifier = Modifier.height(16.dp))
+        }
+
+        // Section 6: Hosts Tools
         item {
             CupertinoSection(
                 title = "Hosts 排查与生成",
