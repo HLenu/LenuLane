@@ -4,7 +4,6 @@ import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.graphics.Bitmap
 import android.graphics.Canvas
-import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
@@ -1664,10 +1663,9 @@ private fun HorizontalSectionDivider() {
 }
 
 private fun drawableToImageBitmap(drawable: Drawable): ImageBitmap? {
-    val size = 72
-    if (drawable is BitmapDrawable && drawable.bitmap != null) {
-        return drawable.bitmap.asImageBitmap()
-    }
+    // The picker keeps one bitmap per installed app, so render every icon into a fixed small
+    // canvas instead of retaining each launcher's full-size bitmap (often 300px+ per app).
+    val size = 108
     return try {
         val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)

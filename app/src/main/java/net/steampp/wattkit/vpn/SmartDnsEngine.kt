@@ -7,6 +7,7 @@ import net.steampp.wattkit.proxy.TrafficTelemetry
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
+import java.net.SocketTimeoutException
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -24,6 +25,8 @@ class SmartDnsEngine(
     companion object {
         private const val MAX_DNS_CACHE_SIZE = 512
         private const val DEFAULT_CACHE_TTL_SEC = 120
+        private const val UPSTREAM_BATCH = 2
+        private const val UPSTREAM_BATCH_TIMEOUT_MS = 600L
     }
 
     private data class DnsCacheKey(val qType: Int, val qName: String)
@@ -176,6 +179,10 @@ class SmartDnsEngine(
         }
     }
 
+    /**
+     * Sends the same query to [UPSTREAM_BATCH] upstreams over one socket and takes the first valid
+     * answer. A dead physical resolver therefore costs one batch timeout instead of one per server.
+     */
     private fun forwardToUpstream(
         queryBytes: ByteArray,
         length: Int,
@@ -183,34 +190,49 @@ class SmartDnsEngine(
         generation: Long,
         ordered: List<String>
     ): ByteArray? {
-        for (dnsIp in ordered) {
+        var index = 0
+        while (index < ordered.size) {
+            val batch = ordered.subList(index, minOf(index + UPSTREAM_BATCH, ordered.size))
+            index += batch.size
+            val targets = ArrayList<Pair<String, InetAddress>>(batch.size)
+            for (ip in batch) {
+                try {
+                    targets += ip to InetAddress.getByName(ip)
+                } catch (_: Exception) {
+                }
+            }
+            if (targets.isEmpty()) continue
+
             var socket: DatagramSocket? = null
             try {
                 socket = DatagramSocket()
                 protectUdp(socket)
-                socket.soTimeout = 550
-                val target = InetAddress.getByName(dnsIp)
-                socket.send(DatagramPacket(queryBytes, length, target, 53))
+                for ((_, address) in targets) {
+                    socket.send(DatagramPacket(queryBytes, length, address, 53))
+                }
                 val recvBuf = ByteArray(2048)
-                val deadlineMs = System.currentTimeMillis() + 550L
-                for (attempt in 0 until 3) {
+                val deadlineMs = System.currentTimeMillis() + UPSTREAM_BATCH_TIMEOUT_MS
+                while (true) {
                     val remaining = (deadlineMs - System.currentTimeMillis()).toInt()
                     if (remaining <= 0) break
                     socket.soTimeout = remaining
                     val recvPkt = DatagramPacket(recvBuf, recvBuf.size)
-                    socket.receive(recvPkt)
-                    if (recvPkt.address == target && recvPkt.port == 53 &&
-                        DnsPacketCodec.matchesResponse(question, recvBuf, recvPkt.length)
-                    ) {
-                        synchronized(cacheLock) {
-                            if (generation == networkGeneration) lastGoodUpstream = dnsIp
-                        }
-                        return recvBuf.copyOf(recvPkt.length)
+                    try {
+                        socket.receive(recvPkt)
+                    } catch (_: SocketTimeoutException) {
+                        break
                     }
+                    if (recvPkt.port != 53) continue
+                    val responder = targets.firstOrNull { it.second == recvPkt.address }?.first ?: continue
+                    if (!DnsPacketCodec.matchesResponse(question, recvBuf, recvPkt.length)) continue
+                    synchronized(cacheLock) {
+                        if (generation == networkGeneration) lastGoodUpstream = responder
+                    }
+                    return recvBuf.copyOf(recvPkt.length)
                 }
             } catch (_: Exception) {
                 synchronized(cacheLock) {
-                    if (generation == networkGeneration && lastGoodUpstream == dnsIp) lastGoodUpstream = null
+                    if (generation == networkGeneration) lastGoodUpstream = null
                 }
             } finally {
                 try { socket?.close() } catch (_: Exception) {}
