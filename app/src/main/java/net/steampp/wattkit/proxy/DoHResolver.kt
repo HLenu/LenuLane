@@ -22,7 +22,11 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.URLEncoder
+import java.util.concurrent.Callable
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorCompletionService
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
 import javax.net.SocketFactory
 
@@ -124,12 +128,20 @@ object DoHResolver {
     private const val MAX_CACHE_ENTRIES = 1024
     private const val MAX_IP_SCORES = 2048
 
+    /** How long the primary DoH endpoint gets alone before the remaining endpoints join the race. */
+    internal const val PROVIDER_STAGGER_MS = 250L
+    /** Hard bound for one hostname, so a dead provider set cannot stall a TCP connect. */
+    internal const val PROVIDER_RACE_TIMEOUT_MS = 6_000L
+
     private val cache = ConcurrentHashMap<String, CachedEntry>()
     private val cacheGenerationLock = Any()
     private var cacheGeneration = 0L
     private val domainLocks = Array(LOCK_STRIPES) { Any() }
     private val ipScores = ConcurrentHashMap<String, Long>()
     private val prefetchScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private val providerExecutor = Executors.newFixedThreadPool(8) { runnable ->
+        Thread(runnable, "lenulane-doh").apply { isDaemon = true }
+    }
 
     @Volatile
     var activeProvider: DoHProvider = DoHProvider.DNSPOD
@@ -146,8 +158,10 @@ object DoHResolver {
     private val dohHttpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
             .socketFactory(ProtectedSocketFactory { tcpProtectCallback })
-            .connectTimeout(2500, TimeUnit.MILLISECONDS)
-            .readTimeout(2500, TimeUnit.MILLISECONDS)
+            .connectTimeout(2000, TimeUnit.MILLISECONDS)
+            .readTimeout(2000, TimeUnit.MILLISECONDS)
+            // Bounds connection retries so one endpoint can never outlive the provider race.
+            .callTimeout(5_000, TimeUnit.MILLISECONDS)
             .retryOnConnectionFailure(true)
             .build()
     }
@@ -251,6 +265,62 @@ object DoHResolver {
 
     fun resolve(hostname: String): String? = resolveWithSource(hostname)?.ip
 
+    /**
+     * Queries [providers] in order but widens the race as soon as the earlier ones stall: the
+     * primary gets [staggerMs] alone, then every remaining endpoint is queried in parallel and the
+     * first non-empty answer wins. Worst case is one endpoint timeout instead of the sum of all.
+     * [query] is injected so the ordering and deadline rules stay unit-testable.
+     */
+    internal fun raceProviderQueries(
+        providers: List<DoHProvider>,
+        staggerMs: Long = PROVIDER_STAGGER_MS,
+        totalMs: Long = PROVIDER_RACE_TIMEOUT_MS,
+        query: (DoHProvider) -> Triple<List<String>, String, Int>?
+    ): Triple<List<String>, String, Int>? {
+        if (providers.isEmpty()) return null
+        val completion = ExecutorCompletionService<Triple<List<String>, String, Int>?>(providerExecutor)
+        val started = ArrayList<Future<Triple<List<String>, String, Int>?>>(providers.size)
+        fun launchNext() {
+            val provider = providers[started.size]
+            started += completion.submit(Callable { query(provider) })
+        }
+
+        val deadline = System.currentTimeMillis() + totalMs
+        val escalateAt = System.currentTimeMillis() + staggerMs
+        launchNext()
+        var completed = 0
+        try {
+            while (true) {
+                val now = System.currentTimeMillis()
+                if (now >= deadline) return null
+                val escalating = started.size < providers.size
+                val until = if (escalating) minOf(escalateAt, deadline) else deadline
+                val finished = completion.poll((until - now).coerceAtLeast(1L), TimeUnit.MILLISECONDS)
+                if (finished == null) {
+                    if (escalating && System.currentTimeMillis() >= escalateAt) {
+                        while (started.size < providers.size) launchNext()
+                    }
+                    continue
+                }
+                completed++
+                val result = try {
+                    finished.get()
+                } catch (_: Exception) {
+                    null
+                }
+                if (result != null) return result
+                // A provider that answered with nothing must not make the caller wait for the stagger.
+                if (started.size < providers.size) {
+                    while (started.size < providers.size) launchNext()
+                } else if (completed >= started.size) {
+                    return null
+                }
+            }
+        } finally {
+            started.forEach { it.cancel(true) }
+        }
+    }
+
     fun resolveWithSource(hostname: String): ResolvedDnsResult? =
         resolveCandidates(hostname).firstOrNull()
 
@@ -297,33 +367,19 @@ object DoHResolver {
             var pickedTtl = 120
             val discoveredIps = mutableListOf<String>()
 
-            // 1. Primary: Active DoH Provider
+            // 1. Race the active DoH provider against the alternates (staggered, first answer wins)
             val provider = activeProvider
-            queryProvider(provider, clean)?.let { (ips, src, ttl) ->
+            val alternates = listOf(DoHProvider.DNSPOD, DoHProvider.ALIDNS, DoHProvider.QIHOO360, DoHProvider.CLOUDFLARE)
+                .filter { it != provider }
+                .filter { it != DoHProvider.CLOUDFLARE || System.currentTimeMillis() >= cloudflareFallbackCooldownUntilMs }
+            val providers = listOf(provider) + alternates
+            raceProviderQueries(providers) { queryProvider(it, clean) }?.let { (ips, src, ttl) ->
                 discoveredIps.addAll(ips)
                 pickedSource = src
                 pickedTtl = ttl
             }
-
-            // 2. Cross-provider DoH fallback (skip Cloudflare if recently timed out)
-            if (discoveredIps.isEmpty()) {
-                val alternates = listOf(DoHProvider.DNSPOD, DoHProvider.ALIDNS, DoHProvider.QIHOO360, DoHProvider.CLOUDFLARE)
-                    .filter { it != provider }
-                for (alt in alternates) {
-                    if (alt == DoHProvider.CLOUDFLARE && System.currentTimeMillis() < cloudflareFallbackCooldownUntilMs) {
-                        continue
-                    }
-                    val altRes = queryProvider(alt, clean)
-                    if (altRes != null) {
-                        discoveredIps.addAll(altRes.first)
-                        pickedSource = altRes.second
-                        pickedTtl = altRes.third
-                        break
-                    }
-                    if (alt == DoHProvider.CLOUDFLARE) {
-                        cloudflareFallbackCooldownUntilMs = System.currentTimeMillis() + 60_000L
-                    }
-                }
+            if (discoveredIps.isEmpty() && DoHProvider.CLOUDFLARE in providers) {
+                cloudflareFallbackCooldownUntilMs = System.currentTimeMillis() + 60_000L
             }
 
             val dohIps = discoveredIps.toList()
