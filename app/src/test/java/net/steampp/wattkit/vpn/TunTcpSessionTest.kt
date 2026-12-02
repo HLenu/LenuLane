@@ -262,11 +262,24 @@ class TunTcpSessionTest {
         assertEquals(peer.clientIsn + 2, peer.packets.last().ack)
         assertEquals(1, peer.closes)
         val wait = requireNotNull(peer.timeWait)
-        assertNull(wait.receive(peer.clientIsn + 2, TCP_ACK, 0, 3_000))
+        assertEquals(TimeWaitOutcome.Ignore, wait.onSegment(peer.clientIsn + 2, TCP_ACK, 0, 3_000))
         val oldExpiry = wait.expiresAt
-        val repeatedFinAck = requireNotNull(wait.receive(peer.clientIsn + 1, TCP_ACK or TCP_FIN, 0, 4_000))
-        assertEquals(peer.clientIsn + 2, repeatedFinAck.ack)
+        val repeatedFinAck = wait.onSegment(peer.clientIsn + 1, TCP_ACK or TCP_FIN, 0, 4_000)
+        assertEquals(peer.clientIsn + 2, (repeatedFinAck as TimeWaitOutcome.Reply).packet.ack)
         assertTrue(wait.expiresAt > oldExpiry)
+    }
+
+    @Test fun synReusingTimeWaitTupleReopensInsteadOfStallingForFourMinutes() {
+        val peer = Peer()
+        peer.establish(window = 0)
+        peer.session.relayFinished()
+        peer.inbound(window = 1)
+        peer.inbound(ack = peer.serverIsn + 2, flags = TCP_ACK or TCP_FIN)
+        assertEquals(1, peer.closes)
+        val wait = requireNotNull(peer.timeWait)
+
+        // A brand-new connection reusing the ephemeral port must not be answered with a stale ACK.
+        assertEquals(TimeWaitOutcome.Reopen, wait.onSegment(peer.clientIsn + 9, TCP_SYN, 0, 1_000))
     }
 
     @Test fun clientFinDoesNotDiscardQueuedUploadWhenLaterServerFinIsAcknowledged() = runBlocking {

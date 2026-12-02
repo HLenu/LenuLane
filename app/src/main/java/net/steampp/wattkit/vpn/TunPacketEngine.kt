@@ -44,7 +44,7 @@ class TunPacketEngine(
         private const val MAX_TCP_RELAYS = 128
         private const val MAX_HALF_OPEN_TCP = 512
         private const val MAX_TCP_TIME_WAIT = 4096
-        private const val MAX_UDP_SESSIONS = 256
+        private const val MAX_UDP_SESSIONS = 64
     }
 
     private fun tcpNow(): Long = TimeUnit.NANOSECONDS.toMillis(System.nanoTime())
@@ -73,8 +73,13 @@ class TunPacketEngine(
     private val tcpSocketReads = Dispatchers.IO.limitedParallelism(MAX_TCP_RELAYS)
     @OptIn(ExperimentalCoroutinesApi::class)
     private val tcpSocketWrites = Dispatchers.IO.limitedParallelism(MAX_TCP_RELAYS)
+    private val udpScope = CoroutineScope(SupervisorJob())
     @OptIn(ExperimentalCoroutinesApi::class)
-    private val udpScope = CoroutineScope(Dispatchers.IO.limitedParallelism(32) + SupervisorJob())
+    private val udpSends = Dispatchers.IO.limitedParallelism(16)
+    // Every UDP flow parks one thread inside the blocking upstream socket read, so the receive
+    // dispatcher must be wide enough for the whole session table or the oldest flows starve.
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val udpReceives = Dispatchers.IO.limitedParallelism(MAX_UDP_SESSIONS)
 
     private val tcpSessions = ConcurrentHashMap<TunTcpKey, TunTcpSession>()
     private val tcpTimeWait = LinkedHashMap<TunTcpKey, TunTcpTimeWait>()
@@ -355,18 +360,28 @@ class TunPacketEngine(
                 }
 
                 val now = tcpNow()
-                synchronized(tcpTimeWait) {
-                    val waiting = tcpTimeWait[key]
-                    if (waiting != null && waiting.expiresAt > now) {
-                        waiting.receive(seqNum, flags, payloadLen, now)?.let(::writeTunPacket)
-                        return
-                    }
-                    if (waiting != null) tcpTimeWait.remove(key)
-                }
-
                 val hasReset = flags and PacketChecksum.TCP_RST != 0
                 val isSyn = flags and PacketChecksum.TCP_SYN != 0 &&
                     flags and (PacketChecksum.TCP_ACK or PacketChecksum.TCP_FIN or PacketChecksum.TCP_RST) == 0
+
+                synchronized(tcpTimeWait) {
+                    val waiting = tcpTimeWait[key]
+                    if (waiting != null) {
+                        if (waiting.expiresAt <= now) {
+                            tcpTimeWait.remove(key)
+                        } else {
+                            when (val outcome = waiting.onSegment(seqNum, flags, payloadLen, now)) {
+                                is TimeWaitOutcome.Reply -> {
+                                    writeTunPacket(outcome.packet)
+                                    return
+                                }
+                                TimeWaitOutcome.Ignore -> return
+                                TimeWaitOutcome.Reopen -> tcpTimeWait.remove(key)
+                            }
+                        }
+                    }
+                }
+
                 if (isSyn) {
                     if (!running || !tcpHalfOpen.tryAcquire()) return
                     val shift = PacketChecksum.parseTcpWindowScale(pkt, ihl, dataOffset)
@@ -464,7 +479,7 @@ class TunPacketEngine(
 
         fun start() {
             // Initialize socket and drain outbound datagrams sequentially off the TUN reader thread.
-            sendJob = udpScope.launch {
+            sendJob = udpScope.launch(udpSends) {
                 val sock = try {
                     DatagramSocket().also {
                         protectUdp(it)
@@ -476,7 +491,7 @@ class TunPacketEngine(
                 }
                 socket = sock
 
-                receiveJob = udpScope.launch {
+                receiveJob = udpScope.launch(udpReceives) {
                     val buf = ByteArray(4096)
                     val pkt = DatagramPacket(buf, buf.size)
                     while (running && !sock.isClosed) {

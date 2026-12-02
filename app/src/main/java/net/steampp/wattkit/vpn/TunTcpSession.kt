@@ -34,6 +34,16 @@ private fun sequenceSpace(flags: Int): Int =
 private fun unwrap(wireSeq: Long, reference: Long): Long =
     reference + (wireSeq.toInt() - reference.toInt())
 
+/** What a TIME_WAIT entry does with an arriving segment. */
+internal sealed interface TimeWaitOutcome {
+    /** Answer the peer (a retransmitted FIN, for example) and keep the entry. */
+    data class Reply(val packet: ByteArray) : TimeWaitOutcome
+    /** A pure duplicate inside the window: drop it without a response. */
+    data object Ignore : TimeWaitOutcome
+    /** The peer reused the 4-tuple for a new connection; evict the entry and admit the SYN. */
+    data object Reopen : TimeWaitOutcome
+}
+
 internal class TunTcpTimeWait(
     private val key: TunTcpKey,
     private val sendNext: Long,
@@ -43,16 +53,23 @@ internal class TunTcpTimeWait(
     var expiresAt = now + TIME_WAIT_MS
         private set
 
-    fun receive(seq: Long, flags: Int, length: Int, now: Long): ByteArray? {
-        if (flags and PacketChecksum.TCP_RST != 0) return null
+    fun onSegment(seq: Long, flags: Int, length: Int, now: Long): TimeWaitOutcome {
+        if (flags and PacketChecksum.TCP_RST != 0) return TimeWaitOutcome.Ignore
+        // A fresh SYN cannot belong to the closed connection, so holding the 4-tuple for another
+        // 240 s would block the client's next connect on a reused ephemeral port.
+        if (flags and PacketChecksum.TCP_SYN != 0 &&
+            flags and (PacketChecksum.TCP_ACK or PacketChecksum.TCP_FIN or PacketChecksum.TCP_RST) == 0
+        ) {
+            return TimeWaitOutcome.Reopen
+        }
         val start = unwrap(seq, receiveNext)
-        if (length == 0 && sequenceSpace(flags) == 0 && start == receiveNext) return null
+        if (length == 0 && sequenceSpace(flags) == 0 && start == receiveNext) return TimeWaitOutcome.Ignore
         if (flags and PacketChecksum.TCP_FIN != 0 &&
             start + length + sequenceSpace(flags) == receiveNext
         ) {
             expiresAt = now + TIME_WAIT_MS
         }
-        return key.reply(sendNext, receiveNext, PacketChecksum.TCP_ACK)
+        return TimeWaitOutcome.Reply(key.reply(sendNext, receiveNext, PacketChecksum.TCP_ACK))
     }
 
     companion object {
