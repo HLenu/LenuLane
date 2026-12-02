@@ -83,7 +83,8 @@ flowchart LR
 | 最新版本 | **v1.5.0**（`versionCode = 9`） |
 | 包名 | `net.steampp.wattkit`（debug 构建带 `.debug` 后缀，可与正式版并存） |
 | 系统要求 | Android 7.0+（`minSdk 24`，`compileSdk / targetSdk 34`） |
-| 安装包体积 | release `2,410,091` 字节（约 `2.3 MB`，R8 + 资源压缩，零 `.so`、无相机权限）；debug 约 `16.7 MB` |
+| 安装包体积 | release `2,449,601` 字节（约 `2.3 MB`，R8 + 资源压缩，零 `.so`、无相机权限）；debug 约 `16.7 MB` |
+| 签名 | v1.5.0 release APK 使用与 v1.4.2 相同的本地 **Watt Toolkit Repair Test** 证书（`f45653e0…0767de5`）；debug 构建与 CI 产物使用调试证书 |
 | 自动化测试 | 87 项纯 JVM JUnit 4 单元测试：SNI / TLS 分片 / Happy Eyeballs / TUN TCP 状态机与背压 / TIME_WAIT 复用 / DoH 节点竞争 / Fake-IP LRU / 规则索引 / DNS 缓存 / TCP 校验与 WSOPT / TOTP / 备份加密 |
 | 视觉设计 | 雾蓝 `#53699A` · 浅蓝 `#8AA8DC` · 冷雾背景 `#E9EDF7` · 悬浮液态玻璃底栏 |
 
@@ -129,7 +130,7 @@ cd LenuLane
 - `app/build/outputs/apk/release/app-release.apk`
 - `app/build/outputs/apk/debug/app-debug.apk`
 
-若需正式签名，可通过环境变量提供密钥（未配置时 release 自动回退 debug 签名）：
+正式签名可通过环境变量提供密钥，也可写入本机 `local.properties`（该文件已被 `.gitignore` 排除）：
 
 ```bash
 export WATTKIT_STORE_FILE=/path/to/release.keystore
@@ -138,11 +139,20 @@ export WATTKIT_KEY_ALIAS=your-alias
 export WATTKIT_KEY_PASSWORD=******
 ```
 
+```properties
+wattkit.storeFile=/path/to/release.keystore
+wattkit.storePassword=******
+wattkit.keyAlias=your-alias
+wattkit.keyPassword=******
+```
+
+未提供密钥时 release 会回退 debug 签名，因此 GitHub Actions 上的 APK 仅用于验证；发布资产由持有密钥的本地构建产出。
+
 ---
 
 ## 已知限制
 
-- 当前 CI / 本地产物在未配置签名密钥时使用**调试证书**；覆盖安装其它签名的旧版前需先卸载。
+- v1.5.0 release APK 可用本地正式证书直接覆盖 v1.4.2；debug APK 与 CI 产物使用**调试证书**，与正式版签名不同，覆盖安装前需先卸载。
 - 超过 32 路并发 UDP 会话的收益来自调度器容量修正与代码推导，尚未在受控网络下做并发压测：测试机没有可用的 UDP 应答服务，NTP 查询在关闭 VPN 后同样无回包。
 - 高负载吞吐未做基准对比：测试环境的公网带宽约 100 KB/s，且手机与主机不在同一网段。
 - Android 14 模拟器曾记录「启动期系统服务反复重启」；本轮在 Android 17 真机上未复现，也未改动 VPN 生命周期。
@@ -152,7 +162,7 @@ export WATTKIT_KEY_PASSWORD=******
 
 ## 版本历史
 
-- **[v1.5.0](https://github.com/HLenu/LenuLane/releases/tag/v1.5.0)**：整合 PR #5 的 TUN TCP 状态机与背压修复（握手 ACK 校验、SYN-ACK 重传、半开回收、窗口/MSS 分片、乱序重组、按未确认字节重传、关闭等待确认）；修复 TIME_WAIT 四元组复用、UDP 会话收包饥饿、DoH 串行回退、SmartDNS 物理上游串行、DNS 雷达热路径全表清理、本地代理绑定竞态；限制应用图标内存占用；工具页暴露本地代理地址；CI 上传 APK 与测试报告；新增 7 项回归测试，并完成 Android 17 真机验证。
+- **[v1.5.0](https://github.com/HLenu/LenuLane/releases/tag/v1.5.0)**：整合 PR #5 的 TUN TCP 状态机与背压修复（握手 ACK 校验、SYN-ACK 重传、半开回收、窗口/MSS 分片、乱序重组、按未确认字节重传、关闭等待确认）；修复 TIME_WAIT 四元组复用、UDP 会话收包饥饿、DoH 串行回退、SmartDNS 物理上游串行、DNS 雷达热路径全表清理、本地代理绑定竞态；限制应用图标内存占用；工具页暴露本地代理地址；CI 上传 APK 与测试报告；新增 7 项回归测试，并完成 Android 17 真机验证；release 使用与 v1.4.2 相同的本地正式证书，可直接覆盖升级。
 - **[v1.4.2](https://github.com/HLenu/LenuLane/releases/tag/v1.4.2)**：修复 R8 Full Mode 下 Compose 生命周期反射导致的启动闪退；修复首包读取期间 `SocketTimeoutException` 未捕获导致的进程崩溃；修复 DoH 候选分数并发更新触发 `TimSort` 比较契约异常，并补充回归测试。
 - **[v1.4.1](https://github.com/HLenu/LenuLane/releases/tag/v1.4.1)**：启用 R8 与资源压缩，APK 从 `10.45 MB` 降至 `1.40 MB`；新增 Happy Eyeballs 并发建连、活跃会话保护的 Bounded LRU Fake-IP、无锁域名后缀索引；拆分 TUN 引擎四路协程调度器并实现接收窗口背压与零窗口探测；加固 Keystore 解密、DoH 分段锁、DNS 来源校验与 Compose 生命周期收集。
 - **[v1.4.0](https://github.com/HLenu/LenuLane/releases/tag/v1.4.0)**：清理 ML Kit / CameraX 与相机权限，APK 瘦身 `52.3%`；支持 RFC 7323 `512 KB` 滑窗与独立 RTO；新增 512 项 SmartDNS 缓存、360 DoH、优选测速、自适应双模式 TLS 分片、IP EWMA 排序与扩展污染过滤；新增分应用分流、自定义规则、`otpauth://` 导入与交易确认 Hash。
