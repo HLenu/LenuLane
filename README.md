@@ -31,10 +31,10 @@
 ## 核心功能
 
 ### 1. 进程内高吞吐 TUN 转发引擎
-- **纯 Kotlin 网络内核（`TunPacketEngine`）**：不依赖重型 Go 运行时或外部 `tun2socks` 子进程，开启 R8 压缩后 APK 体积仅 `~1.40 MB`，全架构通用且零 `.so` 崩溃风险。
+- **纯 Kotlin 网络内核（`TunPacketEngine`）**：不依赖重型 Go 运行时或外部 `tun2socks` 子进程，开启 R8 压缩后 APK 体积约 `2.30 MB`，全架构通用且零 `.so` 崩溃风险。
 - **RFC 7323 TCP 窗口缩放**：支持 `WSOPT` 协商，将单流滑动窗口上限由 `64 KB` 提升至 `512 KB`，显著提升跨境高 RTT 链路下的大文件与静态资源吞吐。
 - **后台主动 RTO 与零空载功耗**：基于 `Os.poll` + `Os.pipe()` 阻塞唤醒与 `Os.write()` 直写，空载 CPU 占用 `0.0%`；内置 250ms 周期 RTO 超时重传与半开/僵尸会话回收。
-- **双协议本地代理**：同步提供 `127.0.0.1:28282` 本地 **SOCKS5 / HTTP CONNECT** 监听端口。
+- **双协议本地代理**：同步提供 `127.0.0.1:28282` 本地 **SOCKS5 / HTTP CONNECT** 监听端口，工具页可查看监听状态并复制地址。
 
 ### 2. 防污染 DoH、节点优选与自适应抗 DPI
 - **4 组防污染 DoH 节点 + 一键测速优选**：内置 **腾讯 DoH (`1.12.12.12`)**、**阿里 DoH (`223.5.5.5`)**、**360 DoH (`101.226.4.6`)**、**Cloudflare (`1.1.1.1`)**，支持并发测速并自动切换最快节点。
@@ -63,9 +63,9 @@
 | 产品名称 | **LenuLane**（原名 WattKit，保持包名 `net.steampp.wattkit` 兼容覆盖升级） |
 | 最新版本 | **v1.4.2** (`versionCode = 8`) |
 | 系统要求 | Android 7.0+（`minSdk 24`，`compileSdk / targetSdk 34`） |
-| 安装包体积 | `1.40 MB`（`1,470,712` 字节，R8 + 资源压缩，零 `.so` 原生库与相机权限） |
+| 安装包体积 | 约 `2.30 MB`（R8 + 资源压缩，零 `.so` 原生库与相机权限） |
 | 视觉设计 | 雾蓝 `#53699A` · 浅蓝 `#8AA8DC` · 冷雾背景 `#E9EDF7` · 悬浮液态玻璃底栏 |
-| 自动化测试 | 37 个纯 JVM JUnit 4 单元测试（SNI、TLS 分片、Happy Eyeballs、TCP 初始包超时、DoH 并发排序、Fake-IP LRU、规则索引、DNS 缓存、TCP 校验与 WSOPT、TOTP） |
+| 自动化测试 | 87 个纯 JVM JUnit 4 单元测试（SNI、TLS 分片、Happy Eyeballs、TUN TCP 状态机与背压、TCP 初始包超时、DoH 并发排序与节点竞争、Fake-IP LRU、规则索引、DNS 缓存、TCP 校验与 WSOPT、TOTP、备份加密） |
 
 ---
 
